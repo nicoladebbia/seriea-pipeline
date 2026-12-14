@@ -1258,6 +1258,29 @@ LEAN_PICK_MARKETS = (
     "btts", "draw_no_bet", "alternate_spreads",
     "player_goal_scorer_anytime", "player_shots_on_target", "player_shots",
 )
+# What a plan with room to spare buys of a fixture (lean_pick_plan): every market
+# the pick engine can price, the free plan's list first. No key is added here
+# that neither list holds: each has a consumer in picks.price_key_for_row and a
+# specimen. Probed 2026-12-14 on Frosinone v Lazio four days out (1 credit):
+# player_to_receive_card, player_assists and alternate_totals_cards returned
+# nothing that early, alternate_totals_corners did (Pinnacle, total corners
+# 8.5-11.5: lines our count model does not pass its gate on). The card prop
+# joins the list once a capture near kickoff has given a specimen of it.
+WIDE_PICK_MARKETS = tuple(dict.fromkeys(LEAN_PICK_MARKETS + PICK_EVENT_MARKETS))
+# The captures a fixture can get, in the order a plan pays for them: the T-30
+# commit slot (the price a paper pick is journaled at), the close (what the row
+# is measured against: without it "closing price" is the T-30 price again), and
+# one early look three hours out (what the pages show before the commit).
+PICK_STAGES = ("commit", "closing", "early")
+PICK_EARLY_HOURS = 3.5
+# The early look is of fixtures still outside their commit slot, once each: a
+# slot two hours on fires the stage again, and a fixture priced then would find
+# its own commit capture refused as a repeat by the 45-minute gate.
+PICK_EARLY_MIN_HOURS = 2.0
+PICK_EARLY_REFRESH_MIN = 120.0
+# A closing capture follows the commit capture by as little as one tick of the
+# match clock: the 45-minute gate would call it a repeat.
+PICK_CLOSING_REFRESH_MIN = 10.0
 PICK_MARKETS_FILE = DATA_DIR / "upcoming" / "pick_markets_raw.json"
 PICK_REFRESH_MIN = 45.0
 PICK_SNAPSHOT_DIR = DATA_DIR / "odds_snapshots"
@@ -1336,8 +1359,57 @@ def lean_pick_allowance(league: str = "serie_a", now: datetime | None = None) ->
                        f"on {n_days} day(s) still to play this month, the hard stop and a {margin}-credit margin")
 
 
+def plan_pick_share(monthly_credits: int | None = None) -> int:
+    """Credits a plan of this size has for each fixture's pick markets in the
+    heaviest month it can meet: six rounds of ten, every fixture in a slot of
+    its own (a commit and a closing capture each), a dashboard call every day,
+    the hard stop and the margin all paid for first. Negative on the free plan:
+    it buys pick markets only out of what a lighter month leaves over."""
+    plan = MONTHLY_LIMIT if monthly_credits is None else monthly_credits
+    fixtures = _plan.ROUNDS_PER_MONTH_MAX * _plan.SERIE_A_MATCHES_PER_ROUND
+    money_path = fixtures * 2 * _plan.lean_capture_cost(1) + 31 * _plan.lean_capture_cost(0)
+    spare = plan - math.ceil(LEAN_PICK_MARGIN_FRACTION * plan) - _plan.odds_api_hard_stop(plan) - money_path
+    return spare // fixtures
+
+
+def plan_pick_stages(monthly_credits: int | None = None) -> tuple[str, ...]:
+    """The captures of a fixture's pick markets a plan of this size buys on the
+    lean profile, of PICK_STAGES: the commit slot always (the lean list, while a
+    credit is spare), then one more per wide capture its share affords."""
+    wide = len(WIDE_PICK_MARKETS) * len(REGIONS.split(","))
+    share = plan_pick_share(monthly_credits)
+    return tuple(stage for stage, needs in zip(PICK_STAGES, (1, 2, 3), strict=True) if needs == 1 or share >= needs * wide)
+
+
+def lean_pick_plan(league: str = "serie_a", now: datetime | None = None) -> dict:
+    """What the lean profile buys of each fixture's pick markets, from the plan.
+
+    A property of the plan's SIZE, not of the day (`plan_pick_share`): a step
+    is taken only when every fixture of the heaviest month can have it, so the
+    last round of a month is priced like the first and a quiet month does not
+    change what a fixture gets. Under one wide capture a fixture it is the free
+    plan's rule unchanged: the lean list at the commit slot. Then the wide list
+    at the commit slot, then a closing capture, then an early one. The plan
+    size is the only setting (ODDS_API_MONTHLY_CREDITS): nothing here names a
+    plan. Every purchase is still held to what is spare today
+    (`lean_pick_allowance`, event by event, in `fetch_pick_markets`).
+
+    Returns ``markets``, ``captures`` (the stages bought, of PICK_STAGES),
+    ``per_fixture``, ``allowance`` and ``why``; no captures when today's
+    allowance cannot be counted."""
+    allowance, why = lean_pick_allowance(league, now)
+    share = plan_pick_share()
+    plan = {"markets": LEAN_PICK_MARKETS, "captures": ("commit",), "allowance": allowance, "per_fixture": share,
+            "why": why}
+    if allowance is None:
+        return {**plan, "captures": ()}
+    if share < len(WIDE_PICK_MARKETS) * len(REGIONS.split(",")):
+        return plan
+    return {**plan, "markets": WIDE_PICK_MARKETS, "captures": plan_pick_stages()}
+
+
 def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
-                       refresh_min: float = PICK_REFRESH_MIN) -> dict:
+                       refresh_min: float = PICK_REFRESH_MIN, stage: str = "commit") -> dict:
     """Per-event odds for the pick engine (scripts/betting/picks.py): every
     market in PICK_EVENT_MARKETS for events kicking off within `hours_ahead`,
     RAW (bookmaker -> market -> outcomes, names verbatim) so the parser is
@@ -1345,17 +1417,20 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
     by event id; an event fetched < `refresh_min` ago is skipped, so the T-6h,
     T-3h and every T-30 pre-kickoff cycle can call this and only the first of
     each window pays. Budget: len(PICK_EVENT_MARKETS) credits per event,
-    gated by check_budget_pacing(PRIORITY_EXTRAS) — never critical."""
+    gated by check_budget_pacing(PRIORITY_EXTRAS) — never critical.
+
+    ``stage`` says which capture of a fixture this is (PICK_STAGES). On the
+    lean profile the plan decides which stages are bought and with which list
+    (`lean_pick_plan`); "closing" prices the events of the closing slot again,
+    "early" the ones up to PICK_EARLY_HOURS out. On the full profile the T-6h
+    and T-3h odds stages are the early captures, so "early" buys nothing."""
+    if stage not in PICK_STAGES:
+        raise ValueError(f"stage must be one of {PICK_STAGES}, not {stage!r}")
     sport_key = _resolve_sport_key(league)
     if not _league_is_active(league, "pick markets"):
         return {}
     lean = is_lean()
-    markets = LEAN_PICK_MARKETS if lean else PICK_EVENT_MARKETS
-    if lean:
-        # the free plan buys a slot's markets at its T-30 commit capture only:
-        # a pick is journaled there, on a price at most PRICE_MAX_AGE_H old, so
-        # a price bought hours earlier is never evidence
-        hours_ahead = min(hours_ahead, _plan.LEAN_COMMIT_SLOT_MINUTES / 60.0)
+    markets: tuple = PICK_EVENT_MARKETS
     if not check_api_key() or not HAS_REQUESTS:
         return {}
     store: dict = {"events": {}}
@@ -1364,6 +1439,25 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         store.setdefault("events", {})
     except (OSError, ValueError):
         pass
+    if lean:
+        plan = lean_pick_plan(league)
+        if stage not in plan["captures"]:
+            log.info("Pick markets (%s): not bought on this plan — %s", stage, plan["why"] if plan["allowance"] is None
+                     else f"a {MONTHLY_LIMIT}-credit plan has {plan['per_fixture']} credits a fixture for them")
+            return store
+        markets = plan["markets"]
+        if stage == "commit":
+            # a slot's markets are bought at its T-30 commit capture: a pick is
+            # journaled there, on a price at most PRICE_MAX_AGE_H old
+            hours_ahead = min(hours_ahead, _plan.LEAN_COMMIT_SLOT_MINUTES / 60.0)
+        elif stage == "early":
+            hours_ahead = min(hours_ahead, PICK_EARLY_HOURS)
+            refresh_min = max(refresh_min, PICK_EARLY_REFRESH_MIN)
+    elif stage == "early":
+        return store
+    if stage == "closing":
+        hours_ahead = _plan.LEAN_CLOSING_SLOT_MINUTES / 60.0
+        refresh_min = min(refresh_min, PICK_CLOSING_REFRESH_MIN)
     if lean:
         allowance, why = lean_pick_allowance(league)
         event_cost = len(markets) * len(REGIONS.split(","))
@@ -1390,6 +1484,9 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         return store
     now = datetime.now(timezone.utc)  # noqa: UP017 — module style
     due = _scorer_events_due(events, store, now, hours_ahead, refresh_min)
+    if stage == "early":
+        due = [ev for ev in due if (ko := to_utc(ev.get("commence_time"))) is not None
+               and ko - now >= timedelta(hours=PICK_EARLY_MIN_HOURS)]
     markets_csv = ",".join(markets)
     fetched_ids: list = []
     for ev in due:

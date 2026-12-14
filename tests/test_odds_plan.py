@@ -645,6 +645,10 @@ LEAN_STAGES = [
     "fill_verify_close",
 ]
 SPENDING_OFF_ON_LEAN = ["odds_T72h", "odds_T24h", "odds_T6h", "odds_T3h"]
+# The pick markets' early capture: the lean profile's alone, and only from a plan
+# whose size affords it for every fixture of the heaviest month (not the free plan).
+PLAN_SCALED = ["pick_markets_T3h"]
+PAID_PLAN = 20_000  # the next published plan up from the free one; still lean
 
 
 def _stages_fired_over_a_week(kickoff: datetime) -> set[str]:
@@ -669,16 +673,54 @@ def _stages_fired_over_a_week(kickoff: datetime) -> set[str]:
 
 def test_full_still_schedules_every_stage(world, monkeypatch):
     monkeypatch.setattr(of, "ODDS_PROFILE", "full")
-    assert sched.active_match_clock_stages() == sched.MATCH_CLOCK_STAGES
+    # every stage but the lean profile's own early capture: on full the T-6h and
+    # T-3h odds stages buy the pick markets
+    on_full = [s for s in sched.MATCH_CLOCK_STAGES if s["name"] not in PLAN_SCALED]
+    assert sched.active_match_clock_stages() == on_full
     fired = _stages_fired_over_a_week(datetime(2027, 1, 9, 19, 45, tzinfo=UTC))
-    assert fired == set(STAGES), f"never fired on full: {sorted(set(STAGES) - fired)}"
+    assert fired == set(STAGES) - set(PLAN_SCALED), f"never fired on full: {sorted(set(STAGES) - fired)}"
 
 
 def test_lean_keeps_a_spending_stage_only_when_it_is_critical(world):
     assert [s["name"] for s in sched.active_match_clock_stages()] == LEAN_STAGES
-    assert set(LEAN_STAGES) | set(SPENDING_OFF_ON_LEAN) == set(STAGES)
+    assert set(LEAN_STAGES) | set(SPENDING_OFF_ON_LEAN) | set(PLAN_SCALED) == set(STAGES)
     fired = _stages_fired_over_a_week(datetime(2027, 1, 9, 19, 45, tzinfo=UTC))
     assert fired == set(LEAN_STAGES)
+
+
+def test_what_a_plan_buys_of_the_pick_markets_follows_from_its_size(world, monkeypatch):
+    """The plan size is the one setting. The free plan has nothing for a wide
+    capture (its share of the heaviest month is negative): the lean list at the
+    commit slot, while a credit is spare. The next plan up buys every market
+    the pick engine prices, at three captures a fixture, and is still lean."""
+    wide = len(of.WIDE_PICK_MARKETS)
+    assert set(of.WIDE_PICK_MARKETS) == set(of.LEAN_PICK_MARKETS) | set(of.PICK_EVENT_MARKETS)
+    assert of.plan_pick_share(FREE_PLAN) < 0 and of.plan_pick_stages(FREE_PLAN) == ("commit",)
+    assert of.plan_pick_share(PAID_PLAN) >= 3 * wide and of.plan_pick_stages(PAID_PLAN) == of.PICK_STAGES
+    # the steps in between, by the share alone: one wide capture, then two
+    one = next(n for n in range(FREE_PLAN, PAID_PLAN) if of.plan_pick_share(n) >= wide)
+    two = next(n for n in range(one, PAID_PLAN) if of.plan_pick_share(n) >= 2 * wide)
+    assert of.plan_pick_stages(one) == ("commit",) and of.plan_pick_stages(two) == ("commit", "closing")
+    # the heaviest month's whole bill at three wide captures fits a fifth under the plan
+    fixtures = settings.ROUNDS_PER_MONTH_MAX * settings.SERIE_A_MATCHES_PER_ROUND
+    money = fixtures * 2 * settings.lean_capture_cost(1) + 31 * settings.lean_capture_cost(0)
+    assert money + fixtures * 3 * wide <= 0.8 * PAID_PLAN
+
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: 450)
+    monkeypatch.setattr(of, "_month_fixtures_left", lambda league, now: (10, 3))
+    free = of.lean_pick_plan()
+    assert free["markets"] == of.LEAN_PICK_MARKETS and free["captures"] == ("commit",)
+    _use_plan(monkeypatch, PAID_PLAN)
+    assert settings.odds_api_profile(PAID_PLAN) == "lean"
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: 19_000)
+    paid = of.lean_pick_plan()
+    assert paid["markets"] == of.WIDE_PICK_MARKETS and paid["captures"] == of.PICK_STAGES
+    assert [s["name"] for s in sched.active_match_clock_stages() if s.get("kind") == "picks"] == PLAN_SCALED
+    # an allowance that cannot be counted buys nothing, whatever the plan
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: None)
+    assert of.lean_pick_plan()["captures"] == ()
+    with pytest.raises(ValueError):
+        of.fetch_pick_markets(stage="halftime")
 
 
 def test_full_bills_what_it_estimates(world, monkeypatch):
@@ -2089,3 +2131,48 @@ def test_a_job_with_no_key_logs_no_warning_of_its_own(monkeypatch, caplog):
     # the level's number: a colouring formatter an earlier test installed
     # rewrites `levelname` on the shared record ("\x1b[32mINFO\x1b[0m")
     assert len(said) == 1 and said[0].levelno == logging.INFO
+
+
+def test_a_month_on_the_next_plan_up_prices_every_fixture_three_times(world, monkeypatch):
+    """The same six-round month on a 20,000-credit plan (still the lean profile):
+    the money path is the free plan's to the credit, and each fixture's pick
+    markets are bought with the wide list three hours out, at the commit slot
+    and at the close. Nothing that is off on lean spends."""
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    events, slots = _calendar()
+    world.api.events = events
+    world.write_fixtures(events)
+
+    log = _run_calendar(world, MONTH_START, MONTH_END, tick_minute=7, wake=None)
+    api = world.api
+    assert api.rejected == 0 and log["fired"] == set(LEAN_STAGES) | set(PLAN_SCALED)
+    for context in OFF_CONTEXTS:
+        assert api.during(context) == [], f"{context} made a request on lean: {api.during(context)[:3]}"
+
+    wide_csv = ",".join(of.WIDE_PICK_MARKETS)
+    picks = [c for c in api.paid() if c["kind"] == "event" and c["markets"] == wide_csv]
+    others = [c for c in api.paid() if c not in picks]
+    assert {(c["kind"], c["markets"]) for c in others} == {("bulk", "h2h,totals"), ("event", "alternate_totals")}
+    # the money path: every slot's commit and closing capture, exactly as on the free plan
+    money_path = sum(settings.lean_capture_cost(len(slot)) for slot in slots.values())
+    assert sum(c["cost"] for c in others if c["context"] == "T-30") == money_path
+    assert sum(c["cost"] for c in others if c["context"] == "closing") == money_path
+
+    # three captures of every fixture, each at its own distance from the kickoff
+    kickoff_of = {e["id"]: k for k, slot in slots.items() for e in slot}
+    assert {c["event"] for c in picks} == set(kickoff_of)
+    by_event: dict[str, list[float]] = {}
+    for call in picks:
+        assert call["cost"] == len(of.WIDE_PICK_MARKETS)
+        by_event.setdefault(call["event"], []).append((kickoff_of[call["event"]] - call["at"]).total_seconds() / 60)
+    for event, minutes in by_event.items():
+        early = [m for m in minutes if m > settings.LEAN_COMMIT_SLOT_MINUTES]
+        commit = [m for m in minutes if settings.LEAN_CLOSING_SLOT_MINUTES / 2 < m <= settings.LEAN_COMMIT_SLOT_MINUTES]
+        closing = [m for m in minutes if 0 < m <= settings.LEAN_CLOSING_SLOT_MINUTES / 2]
+        assert len(early) == 1 and 150 <= early[0] <= 210 + settings.MATCH_CLOCK_TICK_MINUTES, (event, minutes)
+        assert len(commit) >= 1 and len(closing) == 1, (event, minutes)
+        assert len(minutes) <= 4, f"{event} was bought {len(minutes)} times: {sorted(minutes)}"
+    spent_on_picks = sum(c["cost"] for c in picks)
+    print(f"\n20K plan: {api.used} of {api.allowance} credits ({api.used / api.allowance:.0%}), {spent_on_picks} on pick markets")
+    assert api.used <= 0.8 * PAID_PLAN
