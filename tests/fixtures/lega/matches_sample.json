@@ -1,0 +1,100 @@
+{
+ "matches": [
+  {
+   "matchId": "serie-a::Football_Match::1d5cf6cccf184f30a80b069317f4608e",
+   "matchDateUtc": "2026-10-31T19:45:00Z",
+   "home": {
+    "shortName": "Milan",
+    "officialName": "Milan"
+   },
+   "away": {
+    "shortName": "Inter",
+    "officialName": "Internazionale"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::abb8f480846447f4be6d6e6150186077",
+   "matchDateUtc": "2026-12-05T17:00:00Z",
+   "home": {
+    "shortName": "Frosinone",
+    "officialName": "Frosinone"
+   },
+   "away": {
+    "shortName": "Inter",
+    "officialName": "Internazionale"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::02ab5aab91de48e7a248a1faecb44527",
+   "matchDateUtc": "2026-12-07T19:45:00Z",
+   "home": {
+    "shortName": "Fiorentina",
+    "officialName": "Fiorentina"
+   },
+   "away": {
+    "shortName": "Cagliari",
+    "officialName": "Cagliari"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::b757c329a6bb47319de857d568dcc2d3",
+   "matchDateUtc": "2026-12-13T11:30:00Z",
+   "home": {
+    "shortName": "Lazio",
+    "officialName": "Lazio"
+   },
+   "away": {
+    "shortName": "Roma",
+    "officialName": "Roma"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::654821c453194d91869d3b581ad9f733",
+   "matchDateUtc": "2027-02-14Z",
+   "home": {
+    "shortName": "Inter",
+    "officialName": "Internazionale"
+   },
+   "away": {
+    "shortName": "Milan",
+    "officialName": "Milan"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::e079e00350144e49a38e376c284b99bb",
+   "matchDateUtc": "2027-03-14Z",
+   "home": {
+    "shortName": "Cagliari",
+    "officialName": "Cagliari"
+   },
+   "away": {
+    "shortName": "Fiorentina",
+    "officialName": "Fiorentina"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::b7abdee7b3174e66a70ee00f3e1c641e",
+   "matchDateUtc": "2027-03-21Z",
+   "home": {
+    "shortName": "Inter",
+    "officialName": "Internazionale"
+   },
+   "away": {
+    "shortName": "Frosinone",
+    "officialName": "Frosinone"
+   }
+  },
+  {
+   "matchId": "serie-a::Football_Match::27696f742b4d4a0890ba8c1395086dbf",
+   "matchDateUtc": "2027-04-18Z",
+   "home": {
+    "shortName": "Roma",
+    "officialName": "Roma"
+   },
+   "away": {
+    "shortName": "Lazio",
+    "officialName": "Lazio"
+   }
+  }
+ ]
+}
