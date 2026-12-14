@@ -33,9 +33,10 @@ would not have cost anyway:
    to start them at bootstrap anyway; that is what a service is.
 2. **Short-interval pollers that decide from state what is due**
    (health-monitor every 30 min, pre-kickoff-monitor every 15, settlement every
-   5): each run asks "is a kickoff stage undispatched / a bet pending / a check
-   due?" and does only that, so a run at load does the work of the tick a few
-   minutes later and removes the blind interval after a boot.
+   5, remote-control every 5): each run asks "is a kickoff stage undispatched /
+   a bet pending / a check due / the Remote Control session gone?" and does only
+   that, so a run at load does the work of the tick a few minutes later and
+   removes the blind interval after a boot.
 
 Everything on a calendar (``StartCalendarInterval``: morning, evening, the
 digest, the retrain, every refresh) NEVER runs at load, and neither does the

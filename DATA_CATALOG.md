@@ -517,6 +517,8 @@ starts nothing by the clock.
 | `odds-line-movement` | hourly | `data/odds_snapshots/`, `odds_movement.json` |
 | `fanta-tracker` | four times a day | the fantacalcio files |
 | `daily-digest`, `state-backup` | 09:00 / 04:45 | the digest card; the off-disk backup of the state files |
+| `code-sync` | every 5 min | the CODE, not a data file: a push to `origin/main` is fetched, tested in a worktree of its own and fast-forwarded into this checkout when its tests pass (`scripts/pipeline/code_sync.py`); what each cycle found is `data/pipeline/code_sync_state.json` |
+| `remote-control` | every 5 min, and at load | no data file but its own notes (`data/monitoring/remote_control.json`): keeps the Claude Remote Control session of this project up in tmux, on a tmux server of its own (`tmux -L seriea-rc`; `scripts/pipeline/remote_control.py`) |
 | `telegram-bot`, `web-dashboard` | always on | the bot; the pages (they read, and write only what a person asks for) |
 
 ### Weekly

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- TEMPLATE, not an installable plist: __PYTHON__ / __REPO__ are filled in, and the
+     environment, working directory and log paths are added, by
+     scripts/utils/install_launchd.py (its dry-run mode prints the result).
+     Never copy this file into ~/Library/LaunchAgents by hand, and never
+     `plutil -convert json` a launchd plist. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.seriea-pipeline.remote-control</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PYTHON__</string>
+		<string>-m</string>
+		<string>scripts.pipeline.remote_control</string>
+	</array>
+	<!-- A poller that decides from state: with the session up a run is one question to
+	     tmux. At load, so the session is back within seconds of a reboot. -->
+	<key>StartInterval</key>
+	<integer>300</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- The tmux server this job may start must outlive the job: launchd otherwise ends
+	     every process a finished job left behind. -->
+	<key>AbandonProcessGroup</key>
+	<true/>
+</dict>
+</plist>
