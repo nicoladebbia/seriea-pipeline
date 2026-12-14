@@ -1281,6 +1281,11 @@ PICK_EARLY_REFRESH_MIN = 120.0
 # A closing capture follows the commit capture by as little as one tick of the
 # match clock: the 45-minute gate would call it a repeat.
 PICK_CLOSING_REFRESH_MIN = 10.0
+# An event stays in the store this long after its kickoff: a settlement reads a
+# match's last price within days (the results feed lists it for three), every
+# capture is archived as it is taken, and a file of one season's events would
+# be 25 MB read at every match page.
+PICK_STORE_KEEP_DAYS = 21
 PICK_MARKETS_FILE = DATA_DIR / "upcoming" / "pick_markets_raw.json"
 PICK_REFRESH_MIN = 45.0
 PICK_SNAPSHOT_DIR = DATA_DIR / "odds_snapshots"
@@ -1416,14 +1421,24 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
     testable against the saved specimen. Merge-writes PICK_MARKETS_FILE keyed
     by event id; an event fetched < `refresh_min` ago is skipped, so the T-6h,
     T-3h and every T-30 pre-kickoff cycle can call this and only the first of
-    each window pays. Budget: len(PICK_EVENT_MARKETS) credits per event,
-    gated by check_budget_pacing(PRIORITY_EXTRAS) — never critical.
+    each window pays. Budget: one credit per market bought and region, per
+    event (the full profile buys PICK_EVENT_MARKETS under
+    check_budget_pacing(PRIORITY_EXTRAS), the lean one what `lean_pick_plan`
+    says the plan affords, event by event out of `lean_pick_allowance`) —
+    never critical.
 
-    ``stage`` says which capture of a fixture this is (PICK_STAGES). On the
-    lean profile the plan decides which stages are bought and with which list
-    (`lean_pick_plan`); "closing" prices the events of the closing slot again,
-    "early" the ones up to PICK_EARLY_HOURS out. On the full profile the T-6h
-    and T-3h odds stages are the early captures, so "early" buys nothing."""
+    ``stage`` says which capture of a fixture this is (PICK_STAGES), and every
+    stored event says which stage bought it (``stage``). On the lean profile
+    the plan decides which stages are bought and with which list; "closing"
+    prices the events of the closing slot again, "early" the ones up to
+    PICK_EARLY_HOURS out. On the full profile the T-6h and T-3h odds stages
+    and every pre-kickoff cycle are its captures, so "early" and "closing" buy
+    nothing there.
+
+    **A match that has kicked off is never bought, and an answer that comes
+    back after its kickoff is not kept**: this store holds pre-match prices,
+    and the one on file for a started match is the last one taken before it.
+    ``fetched_at`` is when each answer came back."""
     if stage not in PICK_STAGES:
         raise ValueError(f"stage must be one of {PICK_STAGES}, not {stage!r}")
     sport_key = _resolve_sport_key(league)
@@ -1447,17 +1462,19 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
             return store
         markets = plan["markets"]
         if stage == "commit":
-            # a slot's markets are bought at its T-30 commit capture: a pick is
-            # journaled there, on a price at most PRICE_MAX_AGE_H old
+            # a slot's markets are bought at its T-30 commit capture, where a
+            # pick is journaled. A run whose purchase fails prices on the newest
+            # capture on file, dated as what it is: `price_is_takeable`
+            # (PRICE_MAX_AGE_H) says whether that still counts.
             hours_ahead = min(hours_ahead, _plan.LEAN_COMMIT_SLOT_MINUTES / 60.0)
         elif stage == "early":
             hours_ahead = min(hours_ahead, PICK_EARLY_HOURS)
             refresh_min = max(refresh_min, PICK_EARLY_REFRESH_MIN)
-    elif stage == "early":
+        else:  # closing
+            hours_ahead = _plan.LEAN_CLOSING_SLOT_MINUTES / 60.0
+            refresh_min = min(refresh_min, PICK_CLOSING_REFRESH_MIN)
+    elif stage != "commit":
         return store
-    if stage == "closing":
-        hours_ahead = _plan.LEAN_CLOSING_SLOT_MINUTES / 60.0
-        refresh_min = min(refresh_min, PICK_CLOSING_REFRESH_MIN)
     if lean:
         allowance, why = lean_pick_allowance(league)
         event_cost = len(markets) * len(REGIONS.split(","))
@@ -1483,14 +1500,22 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         log.error(f"Pick markets: events list failed: {e}")
         return store
     now = datetime.now(timezone.utc)  # noqa: UP017 — module style
-    due = _scorer_events_due(events, store, now, hours_ahead, refresh_min)
-    if stage == "early":
-        due = [ev for ev in due if (ko := to_utc(ev.get("commence_time"))) is not None
-               and ko - now >= timedelta(hours=PICK_EARLY_MIN_HOURS)]
+    # the selector is the scorer fetch's too and lets a kickoff up to 15 minutes
+    # past through: here a match that has started is not bought
+    kickoffs = {ev.get("id"): to_utc(ev.get("commence_time")) for ev in events}
+
+    def to_buy(ko: datetime | None) -> bool:
+        if ko is None:
+            return False
+        return ko - now >= timedelta(hours=PICK_EARLY_MIN_HOURS) if stage == "early" else ko > now
+
+    due = [ev for ev in _scorer_events_due(events, store, now, hours_ahead, refresh_min) if to_buy(kickoffs.get(ev.get("id")))]
     markets_csv = ",".join(markets)
     fetched_ids: list = []
     for ev in due:
         eid = ev["id"]
+        if datetime.now(timezone.utc) >= kickoffs[eid]:  # noqa: UP017 — module style
+            continue  # it kicked off while the events before it were being asked
         if lean:
             allowance, why = lean_pick_allowance(league)
             if allowance is None or allowance < event_cost:
@@ -1514,13 +1539,19 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         except Exception as e:
             log.warning(f"Pick markets fetch failed for {eid}: {e}")
             continue
+        answered = datetime.now(timezone.utc)  # noqa: UP017 — module style
+        if answered >= kickoffs[eid]:
+            log.warning("Pick markets: %s vs %s answered after its kickoff — not kept (the price on file is the "
+                        "last one taken before it)", ev.get("home_team"), ev.get("away_team"))
+            continue
         store["events"][eid] = {
             "home": normalize_team(ev.get("home_team", "")),
             "away": normalize_team(ev.get("away_team", "")),
             "home_raw": ev.get("home_team", ""),
             "away_raw": ev.get("away_team", ""),
             "commence": ev.get("commence_time"),
-            "fetched_at": now.isoformat(),
+            "fetched_at": answered.isoformat(),
+            "stage": stage,
             "bookmakers": [
                 {"title": bm.get("title", "Unknown"),
                  "markets": [{"key": m.get("key"),
@@ -1539,6 +1570,9 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
                  f"{n_mk} markets priced")
         time.sleep(0.3)
     if due:
+        long_ago = now - timedelta(days=PICK_STORE_KEEP_DAYS)
+        store["events"] = {eid: kept for eid, kept in store["events"].items()
+                           if (played := to_utc(kept.get("commence"))) is None or played >= long_ago}
         store["fetched_at"] = now.isoformat()
         store["league"] = league
         PICK_MARKETS_FILE.parent.mkdir(parents=True, exist_ok=True)

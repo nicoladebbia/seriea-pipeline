@@ -920,10 +920,22 @@ def _read(path: Path, default):
 
 
 def _pick_event_for(store: dict, match_key: str) -> dict | None:
-    for ev in (store.get("events") or {}).values():
-        if f"{ev.get('home')} vs {ev.get('away')}" == match_key:
-            return ev
-    return None
+    """The stored per-event prices of a match. The store is keyed by the feed's
+    event id and keeps a played match for weeks, and a pairing comes round
+    every season: of two events of the same two clubs it is the one that
+    kicks off last (the fixture being priced or settled), never the first one
+    the file happens to list."""
+    fits = [ev for ev in (store.get("events") or {}).values() if f"{ev.get('home')} vs {ev.get('away')}" == match_key]
+    if not fits:
+        return None
+    return max(fits, key=lambda ev: _kickoff(ev.get("commence")) or datetime.min.replace(tzinfo=UTC))
+
+
+def _taken_before_kickoff(ev: dict | None) -> bool:
+    """Whether a stored event's prices were sampled before its match began. One
+    that cannot be dated is not a pre-match price."""
+    taken, kickoff = _kickoff((ev or {}).get("fetched_at")), _kickoff((ev or {}).get("commence"))
+    return bool(taken and kickoff and taken <= kickoff)
 
 
 def _kickoff(iso: str | None) -> datetime | None:
@@ -1561,6 +1573,8 @@ def closing_price_for(bet: dict) -> float | None:
             return None
         match_key = bet.get("match") or ""
         ev = _pick_event_for(_read(PICK_MARKETS_RAW, {}), match_key)
+        if not _taken_before_kickoff(ev):
+            ev = None  # a price sampled while the match was played is not its close
         odds_all = (_read(UPCOMING / "odds_full.json", {}) or {}).get("matches", {})
         extra_all = (_read(UPCOMING / "odds_extra_markets.json", {}) or {}).get("matches", {})
         book = build_price_book(odds_all.get(match_key), extra_all.get(match_key), ev)

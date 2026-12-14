@@ -595,11 +595,11 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
                      stage["name"], clv.get("captured", 0))
         except Exception as e:  # noqa: BLE001 - CLV bookkeeping must not fail the stage
             log.warning("odds stage %s: closing-line capture failed — %s", stage["name"], e)
-    if is_critical and "serie_a" in asked:
+    if is_critical and "serie_a" in landed:
         # The close of the pick markets, where the plan buys one: a paper row is
         # measured against the last price on file, which without this is the T-30
-        # price it was recorded at. Never the stage's verdict: the bet markets'
-        # close above is what the money path needs.
+        # price it was recorded at. Never the stage's verdict, and only after the
+        # bet markets' close has landed: that one is what the money path needs.
         try:
             from scripts.data.odds_fetcher import fetch_pick_markets
             fetch_pick_markets(stage="closing")

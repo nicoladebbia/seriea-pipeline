@@ -1102,3 +1102,54 @@ def test_a_goalless_match_is_in_the_timeline_by_its_universe_file(tmp_path, monk
                          ).graded(inter)["actual"] == "1-0"
     # last season's 0-0 of the same pairing is not this bet's match
     assert P.SettlingRun(results).graded({**bet, "date": "2025-12-14"}) is None
+
+
+# ── a match's stored prices: the pairing's newest fixture, sampled before it ──
+
+
+def _stored(tmp_path, monkeypatch, events: dict) -> None:
+    import json
+
+    upcoming = tmp_path / "upcoming"
+    upcoming.mkdir(exist_ok=True)
+    (upcoming / "pick_markets_raw.json").write_text(json.dumps({"events": events}))
+    monkeypatch.setattr(P, "UPCOMING", upcoming)
+    monkeypatch.setattr(P, "PICK_MARKETS_RAW", upcoming / "pick_markets_raw.json")
+
+
+def _half_time_draw_pick() -> dict:
+    return {"match": "Juventus vs Milan", "market": "h2h_h1", "selection": "X",
+            "extra": {"bet_type": "1° tempo 1x2", "player": None}}  # fmt: skip
+
+
+def test_a_pairings_stored_prices_are_its_newest_fixtures(tmp_path, monkeypatch):
+    """The store is keyed by the feed's event id and a pairing comes round
+    every season. Read by the two clubs alone, the first event listed (last
+    season's) priced this season's match and the new one was never read."""
+    last_season = {**EVENT, "commence": "2025-09-20T18:45:00Z", "fetched_at": "2025-09-20T18:10:00+00:00",
+                   "bookmakers": [{"title": "Pinnacle", "markets": [
+                       {"key": "h2h_h1", "outcomes": [{"name": "Draw", "price": 9.99}]}]}]}  # fmt: skip
+    store = {"events": {"old": last_season, "new": EVENT, "other": {**EVENT, "home": "Roma"}}}
+    assert P._pick_event_for(store, "Juventus vs Milan") is EVENT
+    assert P._pick_event_for({"events": {"new": EVENT, "old": last_season}}, "Juventus vs Milan") is EVENT
+    assert P._pick_event_for(store, "Juventus vs Inter") is None
+    # an event nobody can date loses to one that can be
+    undated = {**EVENT, "commence": None}
+    assert P._pick_event_for({"events": {"a": undated, "b": last_season}}, "Juventus vs Milan") is last_season
+
+    _stored(tmp_path, monkeypatch, {"old": last_season, "new": EVENT})
+    assert P.closing_price_for(_half_time_draw_pick()) == 2.17  # this fixture's best draw price, not 9.99
+
+
+@pytest.mark.parametrize(
+    "fetched_at,close",
+    [
+        ("2026-09-06T18:37:00+00:00", 2.17),  # eight minutes before the kickoff
+        ("2026-09-06T18:45:00+00:00", 2.17),
+        ("2026-09-06T18:52:00+00:00", None),  # seven minutes in: an in-play price is not the close
+        (None, None),  # nobody can say when it was sampled
+    ],
+)
+def test_a_price_sampled_after_the_kickoff_is_not_a_picks_close(tmp_path, monkeypatch, fetched_at, close):
+    _stored(tmp_path, monkeypatch, {"e": {**EVENT, "fetched_at": fetched_at}})
+    assert P.closing_price_for(_half_time_draw_pick()) == close
