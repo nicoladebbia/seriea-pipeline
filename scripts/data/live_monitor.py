@@ -24,6 +24,7 @@ Data:
 """
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -768,14 +769,6 @@ def _fetch_footballdata_scores() -> Dict[str, Dict]:
 
 # ─── Live Event Notifications ────────────────────────────────────────────────
 
-def _make_event_key(event: Dict) -> str:
-    """Create a unique key for a live event to deduplicate notifications."""
-    etype = event.get("type", "")
-    minute = event.get("minute", 0)
-    player = event.get("player", event.get("player_out", ""))
-    return f"{etype}:{minute}:{player}"
-
-
 def _fixture_day(match_data: Dict | None) -> str | None:
     """A tracked match's kickoff as its entry holds it, for telling this
     meeting of two clubs from last season's (``live_bet_context.on_this_fixture``).
@@ -858,149 +851,52 @@ def live_pings_allowed(mode: str, match_key: str, match_data: Dict | None,
 
 
 def _send_live_event_notifications(match_key: str, match_data: Dict,
-                                    old_events: List, new_events: List):
-    """Compare old vs new feed events and send coaching-style notifications."""
+                                    old_events: List, new_events: List,
+                                    feed: Dict | None = None):
+    """Announce what this look at the feed holds and nobody was told yet.
+
+    The cards themselves, and the record of what was sent, are
+    ``scripts.data.live_cards.announce``: a goal as a picture, a red card,
+    added time, a penalty, a goal the video referee took back, half time. This
+    function owns the two questions only the monitor answers: is there money
+    on the match (the bet context) and may its cards be sent at all
+    (``live_pings_allowed``, the one gate). Both are asked once, and only when
+    there is something to announce.
+
+    A failure here never reaches the caller: the tick that reads the score
+    for every match on the pitch must not end on one match's card.
+    """
+    def money(home_score: int, away_score: int, minute: int | None):
+        bet_ctx = _get_bet_context(match_key, home_score, away_score, minute,
+                                   player_stats=match_data.get("live_player_stats"),
+                                   match_day=_fixture_day(match_data))
+        mode = _goal_ping_mode()
+        allowed = live_pings_allowed(mode, match_key, match_data,
+                                     bool(bet_ctx and bet_ctx.get("has_bets")))
+        if not allowed:
+            log.info("Live cards for %s are off: no bet on this match (goal pings: %s)", match_key, mode)
+        return bet_ctx, allowed
+
     try:
-        from scripts.pipeline.notify import (PRIORITY_URGENT, notify,
-                                             notify_goal)
-    except Exception:
-        return
+        from scripts.data import live_cards
+        live_cards.announce(match_key, match_data, old_events, new_events, feed=feed, money=money,
+                            league=_match_league_key(match_key, match_data))
+    except Exception:  # noqa: BLE001 - see the docstring
+        log.exception("Live cards failed for %s", match_key)
 
-    # Build set of already-seen event keys
-    seen_keys = {_make_event_key(e) for e in old_events}
 
-    home = match_data.get("home_team", match_key.split(" vs ")[0] if " vs " in match_key else match_key)
-    away = match_data.get("away_team", match_key.split(" vs ")[1] if " vs " in match_key else "")
-
-    # Derive score from ALL goal events (not from snapshots, which lag behind).
-    # The Odds API score can be minutes behind SofaScore events.
-    all_events = new_events  # new_events is the full current event list
-    h_score = sum(1 for e in all_events if e.get("type") == "goal"
-                  and e.get("is_home") is True and e.get("goal_type") != "ownGoal")
-    h_score += sum(1 for e in all_events if e.get("type") == "goal"
-                   and e.get("is_home") is False and e.get("goal_type") == "ownGoal")
-    a_score = sum(1 for e in all_events if e.get("type") == "goal"
-                  and e.get("is_home") is False and e.get("goal_type") != "ownGoal")
-    a_score += sum(1 for e in all_events if e.get("type") == "goal"
-                   and e.get("is_home") is True and e.get("goal_type") == "ownGoal")
-
-    # Fallback to snapshot if no goal events (shouldn't happen, but safe)
-    if h_score == 0 and a_score == 0:
-        snapshots = match_data.get("snapshots", [])
-        if snapshots:
-            last_score = snapshots[-1].get("score", [0, 0])
-            h_score, a_score = last_score[0], last_score[1]
-
-    # Find new events (not seen before)
-    new_goal_events = []
-    new_other_events = []
-    for event in new_events:
-        key = _make_event_key(event)
-        if key in seen_keys:
-            continue
-        if event.get("type") == "goal":
-            new_goal_events.append(event)
-        else:
-            new_other_events.append(event)
-
-    # Get bet context once for all events in this match
-    latest_minute = None
-    if new_goal_events:
-        latest_minute = max(e.get("minute", 0) for e in new_goal_events)
-    elif new_other_events:
-        latest_minute = max(e.get("minute", 0) for e in new_other_events)
-    bet_ctx = _get_bet_context(match_key, h_score, a_score, latest_minute,
-                               player_stats=match_data.get("live_player_stats"),
-                               match_day=_fixture_day(match_data))
-
-    # Goal/red-card pings: "all" (every tracked match — Nicola's 2026-09-05
-    # ask, now that the events arrive via ESPN within seconds) or "bets"
-    # (the 2026-08-31 setting: only matches carrying a journal bet).
-    _mode = _goal_ping_mode()
-    if not live_pings_allowed(_mode, match_key, match_data,
-                              bool(bet_ctx and bet_ctx.get("has_bets"))):
-        if new_goal_events or new_other_events:
-            log.info("Live events on %s suppressed — no bets on this match (goal pings: %s)",
-                     match_key, _mode)
-        return
-
-    # Send goal notifications (batch multiple into one if needed)
-    if len(new_goal_events) > 1 and bet_ctx and bet_ctx.get("has_bets"):
-        # Multi-goal batch: combine into single message
-        goal_lines = []
-        for event in new_goal_events:
-            minute = event.get("minute", 0)
-            player = event.get("player", "Unknown")
-            is_home = event.get("is_home", True)
-            team = home if is_home else away
-            goal_type = event.get("goal_type", "regular")
-            scorer = player
-            if goal_type == "ownGoal":
-                scorer = f"{player} (OG)"
-            elif goal_type == "penalty":
-                scorer = f"{player} (pen)"
-            goal_lines.append(f"{scorer} ({team}) {minute}'")
-        try:
-            msg = f"GOALS! {match_key.replace(' vs ', ' ')} {h_score}-{a_score}\n"
-            msg += "\n".join(f"  {gl}" for gl in goal_lines)
-            if bet_ctx and bet_ctx.get("has_bets"):
-                msg += "\n"
-                for b in bet_ctx["bets"]:
-                    msg += f"\n  \u00b7 {b['selection']}: {b['commentary']}"
-            # URGENT stated, not inherited: this branch runs only when there
-            # are bets on the match, and priority is what breaks quiet hours.
-            notify(msg, title=f"GOALS {h_score}-{a_score}", level="info",
-                   category="live", priority=PRIORITY_URGENT)
-        except Exception as e:
-            log.debug("Batch goal notification failed: %s", e)
-    else:
-        for event in new_goal_events:
-            minute = event.get("minute", 0)
-            player = event.get("player", "Unknown")
-            is_home = event.get("is_home", True)
-            team = home if is_home else away
-            goal_type = event.get("goal_type", "regular")
-            scorer = player
-            if goal_type == "ownGoal":
-                scorer = f"{player} (OG)"
-            elif goal_type == "penalty":
-                scorer = f"{player} (pen)"
-            try:
-                notify_goal(
-                    match_key=match_key,
-                    scorer=scorer,
-                    team=team,
-                    home_score=h_score,
-                    away_score=a_score,
-                    minute=minute,
-                    is_home=is_home,
-                    bet_context=bet_ctx,
-                )
-            except Exception as e:
-                log.debug("Goal notification failed: %s", e)
-
-    # Other events (red cards, etc.)
-    for event in new_other_events:
-        etype = event.get("type", "")
-        minute = event.get("minute", 0)
-        player = event.get("player", "Unknown")
-        is_home = event.get("is_home", True)
-        team = home if is_home else away
-
-        if etype == "card":
-            card_type = event.get("card_type", "")
-            if card_type in ("red", "yellowRed"):
-                # Only notify if user has bets on this match
-                if bet_ctx and bet_ctx.get("has_bets"):
-                    card_label = "Red card" if card_type == "red" else "Second yellow"
-                    msg = f"{card_label}: {player} ({team}) {minute}'"
-                    msg += f"\nYou have {len(bet_ctx['bets'])} bet(s) on this match \u2014 could shift the game."
-                    try:
-                        # Bet-gated two lines up \u2014 URGENT stated, not inherited.
-                        notify(msg, title=f"RED: {match_key}", level="warning",
-                               category="live", priority=PRIORITY_URGENT)
-                    except Exception as e:
-                        log.debug("Red card notification failed: %s", e)
+def _cards_turn():
+    """The live cards' lock (``live_cards.one_at_a_time``) for the full-time
+    card, which this module sends on its own latch. It yields whether it is
+    this caller's turn: when another process is still sending cards the
+    full-time card is left to the next poll, unlatched. Without the cards'
+    module there is no lock and the text card still goes."""
+    try:
+        from scripts.data import live_cards
+        return live_cards.one_at_a_time()
+    except Exception:  # noqa: BLE001 - the card matters more than its lock
+        log.exception("The live cards' lock is not there: the full-time card goes without it")
+        return contextlib.nullcontext(True)
 
 
 # ─── Core Poll Logic ──────────────────────────────────────────────────────────
@@ -1048,9 +944,12 @@ def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) 
         entry["live_fetched_at"] = live_data.get("fetched_at", "")
         entry["live_source"] = source
     entry.pop("live_fetch_error", None)
+    if live_data.get("teams"):
+        # the two clubs as the feed names them (id, kit colour, crest): what a card is drawn with
+        entry["live_teams"] = live_data["teams"]
 
-    # ── Live event notifications (goals, red cards) ──
-    _send_live_event_notifications(mk, entry, old_events, new_events)
+    # ── Live cards (goals, red cards, added time, penalties, half time) ──
+    _send_live_event_notifications(mk, entry, old_events, new_events, feed=live_data)
 
 
 PLAYER_BACKFILL_TRIES = 3
@@ -1771,17 +1670,43 @@ def poll_once() -> Dict:
                                           bool(bet_ctx and bet_ctx.get("has_bets"))):
                     mdata["_ft_notified"] = True
                     continue
-                try:
-                    from scripts.pipeline.notify import notify_full_time
-                    notify_full_time(
-                        match_key=mk,
-                        home_score=fs[0],
-                        away_score=fs[1],
-                        bet_context=bet_ctx,
-                    )
-                    mdata["_ft_notified"] = True
-                except Exception as e:
-                    log.debug("FT notification failed: %s", e)
+                # The picture, the scorers and the stats; the card's own latch is
+                # written with the send (the matchday reaches the disk at the end
+                # of the poll, and a poll that dies in between would send it again).
+                # One process at a time (the dashboard's "poll now" runs this poll
+                # too): the second reads the latch the first one wrote.
+                extras: Dict = {}
+                with _cards_turn() as turn:
+                    if not turn:
+                        log.warning("Another process is still sending cards: the full-time card of %s "
+                                    "is left to the next poll", mk)
+                        continue
+                    try:
+                        from scripts.data import live_cards
+                        if live_cards.full_time_sent(mk, mdata):
+                            mdata["_ft_notified"] = True
+                            continue
+                        extras = live_cards.full_time_extras(mk, mdata, fs)
+                    except Exception:  # noqa: BLE001 - the text card goes
+                        log.exception("The full-time picture of %s could not be made", mk)
+                    try:
+                        from scripts.pipeline.notify import notify_full_time
+                        notify_full_time(
+                            match_key=mk,
+                            home_score=fs[0],
+                            away_score=fs[1],
+                            bet_context=bet_ctx,
+                            **extras,
+                        )
+                        mdata["_ft_notified"] = True
+                    except Exception:  # noqa: BLE001 - tried again at the next poll
+                        log.exception("FT notification failed for %s", mk)
+                        continue
+                    try:
+                        from scripts.data import live_cards
+                        live_cards.note_full_time(mk, mdata)
+                    except Exception:  # noqa: BLE001 - the matchday's own latch still holds
+                        log.exception("The full-time card of %s is not in the sent-state", mk)
 
     # ── Reconciliation: cross-check scores across sources ──
     reconciliation_discrepancies = 0

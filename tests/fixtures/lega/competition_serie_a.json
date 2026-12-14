@@ -1,0 +1,210 @@
+{
+ "slug": "serie-a",
+ "tags": [
+  {
+   "title": "2025/2026",
+   "slug": "season-5f0e080fc3a44073984b75b3a8e06a8a",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::5f0e080fc3a44073984b75b3a8e06a8a"
+   }
+  },
+  {
+   "title": "2006/2007",
+   "slug": "season-f747d58db53b4abfa7f2e30595e7537c",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::f747d58db53b4abfa7f2e30595e7537c"
+   }
+  },
+  {
+   "title": "2007/2008",
+   "slug": "season-c977c1291da240f2949d8ecc974c1484",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::c977c1291da240f2949d8ecc974c1484"
+   }
+  },
+  {
+   "title": "2008/2009",
+   "slug": "season-1194a392b709425786597e5990f51a1f",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::1194a392b709425786597e5990f51a1f"
+   }
+  },
+  {
+   "title": "2009/2010",
+   "slug": "season-2732c5f6964240a5b1969f469f1161e8",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::2732c5f6964240a5b1969f469f1161e8"
+   }
+  },
+  {
+   "title": "2010/2011",
+   "slug": "season-ed367b17c233401eb9f05e8c347aeba9",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::ed367b17c233401eb9f05e8c347aeba9"
+   }
+  },
+  {
+   "title": "2011/2012",
+   "slug": "season-ddaf4683e03b46c99648ad7ab6b8f1d6",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::ddaf4683e03b46c99648ad7ab6b8f1d6"
+   }
+  },
+  {
+   "title": "2013/2014",
+   "slug": "season-caa5effbad0f4c998fdc4ca0e7b2296a",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::caa5effbad0f4c998fdc4ca0e7b2296a"
+   }
+  },
+  {
+   "title": "2016/2017",
+   "slug": "season-9a3082a64aae46a7829a9e3bbac8ec27",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::9a3082a64aae46a7829a9e3bbac8ec27"
+   }
+  },
+  {
+   "title": "2017/2018",
+   "slug": "season-5e1b217da037428e865ab5b748ceed36",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::5e1b217da037428e865ab5b748ceed36"
+   }
+  },
+  {
+   "title": "2019/2020",
+   "slug": "season-1c0d03c3412e4e23a2ea056edc28ef16",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::1c0d03c3412e4e23a2ea056edc28ef16"
+   }
+  },
+  {
+   "title": "2022/2023",
+   "slug": "season-65f4d59dedbb43b68197b0ff0529fa21",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::65f4d59dedbb43b68197b0ff0529fa21"
+   }
+  },
+  {
+   "title": "2023/2024",
+   "slug": "season-104a84bc07f641e685f70a850c6399eb",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::104a84bc07f641e685f70a850c6399eb"
+   }
+  },
+  {
+   "title": "2024/2025",
+   "slug": "season-1e32f55e98fc408a9d1fc27c0ba43243",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::1e32f55e98fc408a9d1fc27c0ba43243"
+   }
+  },
+  {
+   "title": "1986/1987",
+   "slug": "season-3c32d4e89ea84fc1b2ae0c1d0bff73f2",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::3c32d4e89ea84fc1b2ae0c1d0bff73f2"
+   }
+  },
+  {
+   "title": "1987/1988",
+   "slug": "season-c1b0de066be8443ebf5e4002a0b49a44",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::c1b0de066be8443ebf5e4002a0b49a44"
+   }
+  },
+  {
+   "title": "1989/1990",
+   "slug": "season-cbfca8c1b3f84ea0bf9baee58345586b",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::cbfca8c1b3f84ea0bf9baee58345586b"
+   }
+  },
+  {
+   "title": "1993/1994",
+   "slug": "season-7ac8f85f186148f8a1d8b13f53315352",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::7ac8f85f186148f8a1d8b13f53315352"
+   }
+  },
+  {
+   "title": "1994/1995",
+   "slug": "season-f8e546aa132c4a978f3320817ceff4e6",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::f8e546aa132c4a978f3320817ceff4e6"
+   }
+  },
+  {
+   "title": "1995/1996",
+   "slug": "season-05c48b289bee4b0c9425a93f8a6b20f1",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::05c48b289bee4b0c9425a93f8a6b20f1"
+   }
+  },
+  {
+   "title": "1997/1998",
+   "slug": "season-7ea58e7fb80f4a1c84bf39886226b430",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::7ea58e7fb80f4a1c84bf39886226b430"
+   }
+  },
+  {
+   "title": "1998/1999",
+   "slug": "season-b217831d22bc4f28b54f9918c0127c8c",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::b217831d22bc4f28b54f9918c0127c8c"
+   }
+  },
+  {
+   "title": "2000/2001",
+   "slug": "season-51c0c76eee0e478ea47d893a9b810b68",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::51c0c76eee0e478ea47d893a9b810b68"
+   }
+  },
+  {
+   "title": "2001/2002",
+   "slug": "season-986729455c864489963e431bdd11cb39",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::986729455c864489963e431bdd11cb39"
+   }
+  },
+  {
+   "title": "2002/2003",
+   "slug": "season-04b94f42816a4906ac16e984584b17a1",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::04b94f42816a4906ac16e984584b17a1"
+   }
+  },
+  {
+   "title": "2003/2004",
+   "slug": "season-1f4fe4f925844ad0905c700d912ca376",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::1f4fe4f925844ad0905c700d912ca376"
+   }
+  },
+  {
+   "title": "2004/2005",
+   "slug": "season-45b5be3df6ac42ed91f509f52fbde9f7",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::45b5be3df6ac42ed91f509f52fbde9f7"
+   }
+  },
+  {
+   "title": "2026/2027",
+   "slug": "season-ed7fdc2a3e7b408b942ec177b7b956b5",
+   "extraData": {
+    "seasonId": "serie-a::Football_Season::ed7fdc2a3e7b408b942ec177b7b956b5",
+    "isCurrent": true
+   }
+  },
+  {
+   "title": "2012/2013",
+   "slug": "season-91cb72741fa54488a054803a616980c8"
+  },
+  {
+   "title": "2015/2016",
+   "slug": "season-f79cca154ea44ff88c461470e25dee9f"
+  }
+ ]
+}

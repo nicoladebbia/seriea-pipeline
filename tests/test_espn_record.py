@@ -1336,3 +1336,66 @@ def test_with_no_key_events_nobody_can_say_how_a_man_was_sent_off(specimens):
     bare = copy.deepcopy(summary)
     bare["keyEvents"] = []
     assert {p["second_yellow"] for p in er.parse_summary(bare, match)["players"]} == {None}
+
+
+# ---------------------------------------------------------------- one reader of the shot sentence
+
+
+def test_a_shot_row_holds_what_the_one_reader_of_its_sentence_said(specimens, monkeypatch):
+    """The live goal card says how a goal was scored from the same sentence
+    (``live_cards.goal_wording``): both go through ``shot_wording``, so the
+    card and the shot table cannot read one sentence two ways."""
+    summary, match, _ = specimens["new"]
+    read: list[dict] = []
+    real = er.shot_wording
+
+    def recording(text: str, play_type: str) -> dict:
+        out = real(text, play_type)
+        read.append(out)
+        return out
+
+    monkeypatch.setattr(er, "shot_wording", recording)
+    rows = er.shot_rows(summary, match)
+    assert rows and len(read) == len(rows)
+
+    def of_row(row: dict) -> tuple:
+        return (row["situation"], row["body_part"], row["zone"], row["from_cross"], row["from_through_ball"],
+                row["from_headed_pass"], row["is_fast_break"])  # fmt: skip
+
+    def of_reading(w: dict) -> tuple:
+        return (w["situation"], w["body_part"], w["zone"], int(w["from_cross"]), int(w["from_through_ball"]),
+                int(w["from_headed_pass"]), int(w["is_fast_break"]))  # fmt: skip
+
+    assert Counter(of_row(r) for r in rows) == Counter(of_reading(w) for w in read)
+
+
+def test_shot_wording_reads_the_pass_and_the_man_who_made_it():
+    """ESPN's own sentences (Serie A 2026-27)."""
+    cross = er.shot_wording(
+        "Goal! Fiorentina 1, Cagliari 1. Mateo Pellegrino (Fiorentina) header from the centre of the box to the "
+        "bottom left corner. Assisted by Álex Jiménez with a cross.Goal confirmed following VAR Review.",
+        "Goal - Header",
+    )
+    assert cross == {
+        "situation": "assisted",
+        "body_part": "head",
+        "zone": "the centre of the box",
+        "from_cross": True,
+        "from_through_ball": False,
+        "from_headed_pass": False,
+        "is_fast_break": False,
+        "assist": "Álex Jiménez",
+    }
+    counter = er.shot_wording(
+        "Goal! Udinese 1, Como 0. Hassane Kamara (Udinese) left footed shot from the centre of the box to the bottom "
+        "right corner. Assisted by Jurgen Ekkelenkamp with a through ball following a fast break.",
+        "Goal",
+    )
+    assert (counter["situation"], counter["is_fast_break"], counter["from_through_ball"]) == ("fast-break", True, True)
+    assert counter["assist"] == "Jurgen Ekkelenkamp"
+    alone = er.shot_wording(
+        "Goal! Monza 2, Sassuolo 1. Vasilije Adzic (Sassuolo) from a free kick with a right footed shot to the top "
+        "left corner.",
+        "Goal - Free-kick",
+    )
+    assert (alone["situation"], alone["body_part"], alone["assist"]) == ("free-kick", "right-foot", None)
