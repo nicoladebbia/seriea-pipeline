@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# The Mac mini, from another Mac on the same Tailscale network.
+#
+# The mini is the machine that runs the system: the launchd jobs, the data
+# folder, the bets, Telegram. This helper runs on the OTHER Mac (the MacBook
+# Air) and reaches the mini over SSH. `scripts/dev/setup_air.sh` installs it as
+# `mini` on the PATH and writes the `Host mini` entry it uses.
+#
+#   mini              Claude Code ON the mini, in this project (a tmux session
+#                     that stays alive when the lid closes; run again to resume)
+#   mini shell        a plain shell on the mini, in the project folder
+#   mini run CMD...   one command on the mini, in the project folder
+#   mini status       branch, last commit, the code-sync verdict, the services
+#   mini logs [NAME]  the end of a log file on the mini (default: pipeline)
+#   mini data         copy the mini's data folder into THIS clone (one way)
+#   mini config       copy the mini's Claude setup (rules, agents, skills) here
+#   mini dash         open the mini's dashboard in the browser
+#   mini unlock       unlock the mini's login keychain for SSH sessions
+#
+# bash 3.2 (the one macOS ships): no associative arrays, no mapfile.
+set -euo pipefail
+
+HOST="${MINI_SSH_HOST:-mini}"
+REPO_ON_MINI="${MINI_REPO:-dev/seriea-pipeline}" # relative to the mini's home
+SESSION="${MINI_TMUX_SESSION:-air}"
+HERE="$(cd "$(dirname "$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/../.." && pwd)"
+
+die() {
+  echo "mini: $*" >&2
+  exit 1
+}
+
+# One command line on the mini. An SSH command gets a bare PATH, so it goes
+# through the mini's login shell: with a terminal (Claude, a shell) the full
+# interactive profile; without one (status, logs, run) the login profile plus
+# the folders the tools live in. An interactive shell with no terminal can
+# wait on its own profile for ever (seen while testing this script).
+on_mini() {
+  local tty="$1" body
+  shift
+  body="cd ~/$REPO_ON_MINI && $*"
+  if [ -n "$tty" ]; then
+    ssh -t "$HOST" "zsh -lic $(printf '%q' "$body")"
+  else
+    body="export PATH=\"\$HOME/.local/bin:\$HOME/.local/share/mise/shims:\$PATH\"; $body"
+    ssh "$HOST" "zsh -lc $(printf '%q' "$body")" </dev/null
+  fi
+}
+
+reachable() {
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" true 2>/dev/null ||
+    die "cannot reach '$HOST' over SSH. Is Tailscale on (on both Macs)? Run scripts/dev/setup_air.sh once if this Mac was never set up."
+}
+
+mini_hostname() {
+  ssh -G "$HOST" | awk '$1 == "hostname" {print $2}'
+}
+
+cmd_claude() {
+  reachable
+  # A tmux session keeps Claude running on the mini when this Mac sleeps or
+  # the connection drops. It is created once and attached to afterwards.
+  on_mini -t "
+    if ! tmux has-session -t '$SESSION' 2>/dev/null; then
+      tmux new-session -d -s '$SESSION' -c \"\$PWD\" \"zsh -lic 'claude; exec zsh -l'\"
+    fi
+    exec tmux attach -t '$SESSION'"
+}
+
+cmd_shell() {
+  reachable
+  on_mini -t "exec tmux new-session -A -s '$SESSION-shell' -c \"\$PWD\""
+}
+
+cmd_run() {
+  [ $# -gt 0 ] || die "run what? e.g. mini run git status"
+  reachable
+  local line=""
+  for word in "$@"; do line="$line $(printf '%q' "$word")"; done
+  on_mini "" "$line"
+}
+
+cmd_status() {
+  reachable
+  on_mini "" '
+    echo "== code on the mini"
+    git status -sb | head -5
+    git log -1 --format="%h %s (%cr)"
+    echo "== code sync"
+    if [ -f data/pipeline/code_sync_state.json ]; then
+      .venv/bin/python -c "
+import json
+s = json.load(open(\"data/pipeline/code_sync_state.json\"))
+for k in (\"status\", \"checked_at\", \"live_sha\", \"origin_sha\", \"reason\", \"failed_sha\"):
+    if s.get(k) is not None:
+        print(f\"  {k}: {s[k]}\")
+"
+    else
+      echo "  no state file yet"
+    fi
+    echo "== jobs with a failed last run"
+    launchctl list | awk "/com.seriea-pipeline/ && \$2 != 0 && \$2 != \"-\" {print \"  \" \$3 \" exit \" \$2}"
+    echo "== always-on services"
+    launchctl list | awk "/com.seriea-pipeline.(web-dashboard|live-loop|telegram-bot)/ {print \"  \" \$3 \" pid \" \$1}"'
+}
+
+cmd_logs() {
+  reachable
+  local name="${1:-pipeline}"
+  case "$name" in *[!A-Za-z0-9._-]*) die "a log name is letters, digits, dot, dash" ;; esac
+  on_mini "" "tail -n 60 logs/$name.log 2>/dev/null || { echo 'no logs/$name.log; these exist:'; ls logs | head -40; }"
+}
+
+cmd_data() {
+  reachable
+  [ -d "$HERE/.git" ] || die "$HERE is not the project's clone"
+  echo "Copying the mini's data folder into $HERE/data (one way; nothing on the mini changes)…"
+  mkdir -p "$HERE/data"
+  rsync -az --stats --exclude '.*.lock' --exclude '.*.tmp*' \
+    "$HOST:$REPO_ON_MINI/data/" "$HERE/data/" | tail -4
+  echo "Done. This copy is a snapshot: the mini's keeps moving."
+}
+
+cmd_config() {
+  reachable
+  local stamp user_dir slug
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  user_dir="$HOME/.claude"
+  mkdir -p "$user_dir" "$HOME/dev"
+  # A file that differs here is kept beside the new one, never lost.
+  local keep=(--backup "--suffix=.before-mini-$stamp")
+  echo "Copying the mini's Claude setup (rules, agents, hooks, skills)…"
+  rsync -a "${keep[@]}" "$HOST:.claude/CLAUDE.md" "$user_dir/CLAUDE.md"
+  for dir in agents hooks output-styles; do
+    ssh "$HOST" "test -d .claude/$dir" && rsync -a "${keep[@]}" "$HOST:.claude/$dir/" "$user_dir/$dir/"
+  done
+  # skills on the mini are partly links into other folders: copy what they point at
+  ssh "$HOST" "test -d .claude/skills" && rsync -aL --exclude .trash --exclude synced "$HOST:.claude/skills/" "$user_dir/skills/"
+  for file in settings.json keybindings.json statusline.sh; do
+    ssh "$HOST" "test -f .claude/$file" && rsync -a "${keep[@]}" "$HOST:.claude/$file" "$user_dir/$file"
+  done
+  # the workspace rules every project under ~/dev loads
+  for file in CLAUDE.md PROJECTS.md; do
+    ssh "$HOST" "test -f dev/$file" && rsync -a "${keep[@]}" "$HOST:dev/$file" "$HOME/dev/$file"
+  done
+  # the project's notes: same user and same path on both Macs = same folder name
+  slug="$(printf '%s' "$HERE" | sed 's/[^A-Za-z0-9]/-/g')"
+  if ssh "$HOST" "test -d .claude/projects/$slug/memory"; then
+    mkdir -p "$user_dir/projects/$slug/memory"
+    rsync -au "$HOST:.claude/projects/$slug/memory/" "$user_dir/projects/$slug/memory/"
+  fi
+  echo "Done. Logins, chat history and plugins are per Mac and were not copied."
+}
+
+cmd_dash() {
+  local name
+  name="$(mini_hostname)"
+  [ -n "$name" ] || die "no hostname for '$HOST' in ~/.ssh/config"
+  open "http://$name:5001"
+}
+
+cmd_unlock() {
+  reachable
+  echo "Type the MINI's login password (it unlocks the keychain Claude's login is kept in):"
+  ssh -t "$HOST" 'security unlock-keychain ~/Library/Keychains/login.keychain-db'
+}
+
+case "${1:-claude}" in
+  claude) cmd_claude ;;
+  shell) cmd_shell ;;
+  run)
+    shift
+    cmd_run "$@"
+    ;;
+  status) cmd_status ;;
+  logs)
+    shift
+    cmd_logs "$@"
+    ;;
+  data) cmd_data ;;
+  config) cmd_config ;;
+  dash) cmd_dash ;;
+  unlock) cmd_unlock ;;
+  -h | --help | help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command '$1' (mini help)" ;;
+esac
