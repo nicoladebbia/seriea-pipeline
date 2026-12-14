@@ -195,6 +195,33 @@ def test_a_row_priced_at_the_positions_base_rate_is_tier_c_whatever_the_market()
     assert row["tier"] == "C" and row["basis"] == "position_base" and row["skill"] is None
 
 
+def test_a_thin_history_reads_the_gate_of_thin_histories():
+    """A man with a few matches on file is scored apart: the gate a regular's
+    row passed says nothing about him."""
+    from web.match_markets import _player_tier
+
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.108}},
+            "thin": {"starter": {"shots_o15": {"passed": False, "skill": 0.012}}, "sub": {}}}
+    regular = {"source": "model", "thin": False}
+    newcomer = {"source": "model", "thin": True}
+    assert _player_tier("shots_o15", regular, "starter", gate) == ("A", 0.108)
+    assert _player_tier("shots_o15", newcomer, "starter", gate) == ("B", 0.012)
+    assert _player_tier("shots_o15", newcomer, "sub", gate) == ("C", None)      # nobody measured it
+    assert _player_tier("shots_o15", newcomer, "starter", {"starter": gate["starter"]}) == ("C", None)
+
+
+def test_a_number_of_another_fit_does_not_carry_the_gates_verdict():
+    """The gate is of the fit in use. A played match priced by the fit before
+    it is B with no skill; one every fit on disk was trained through is not a
+    forecast at all."""
+    from web.match_markets import _player_tier
+
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.108}}}
+    assert _player_tier("shots_o15", {"source": "model_earlier"}, "starter", gate) == ("B", None)
+    assert _player_tier("shots_o15", {"source": "model_after"}, "starter", gate) == ("C", None)
+    assert _player_tier("shots_o15", {"source": "model_earlier"}, "starter", {}) == ("C", None)
+
+
 def test_missing_artifacts_degrade_to_empty_groups_and_are_named():
     out = _build(pred=None, goal_pred=None, ext=None, players=None)
     assert out["markets"] == [] and out["players"] == []
@@ -301,6 +328,34 @@ def test_the_per_half_tier_is_a_starters():
     for role in ("sub", "mixed"):
         row = _split_row(measured, gate, "shots_o05", role)
         assert row["tier"] == "C" and row["skill"] is None and row["2h_pct"] == 30.0
+
+
+def test_a_per_half_split_is_worth_no_more_than_the_row_it_is_cut_from():
+    """The split took its tier from the per-half gate and the role alone: a
+    match the fit had been trained through showed its 90-minute row at C and
+    its first half at A, 'measured, passed'."""
+    from web.match_markets import _split_row
+    gate = {"shots_o05": {"passed": True, "skill": 0.05}}
+    measured = {"1h": 0.4, "2h": 0.45, "both": 0.18, "timing": "measured"}
+
+    def split(**market):
+        return _split_row(measured, gate, "shots_o05", "starter", market)
+
+    assert split(source="model")["tier"] == "A" and split(source="model")["skill"] == 0.05
+    for source in ("model_after", "position_base"):
+        assert split(source=source)["tier"] == "C" and split(source=source)["skill"] is None
+    # the fit before the one the gate measured, and a man with a thin history (the per-half
+    # backtest scores every starter together): B at best, and no skill of its own
+    for market in ({"source": "model_earlier"}, {"source": "model", "thin": True}):
+        assert split(**market)["tier"] == "B" and split(**market)["skill"] is None
+    # end to end: the row and its split, built from the same market
+    seen = {"home_players": [{**PLAYERS["home_players"][0], "role": "starter"}], "away_players": []}
+    for pl in seen["home_players"]:
+        pl["markets"] = {k: {**m, "source": "model_after", "split": dict(measured)} for k, m in pl["markets"].items()}
+    full = {"starter": {k: {"passed": True, "skill": 0.05} for k in seen["home_players"][0]["markets"]}}
+    halves = {k: {"passed": True, "skill": 0.05} for k in seen["home_players"][0]["markets"]}
+    for row in _build(floors_gate=full, halves_gate=halves, players=seen)["players"]:
+        assert row["tier"] == "C" and (row.get("split") is None or row["split"]["tier"] == "C")
 
 
 def test_a_predicted_starters_blend_does_not_take_the_starters_tier():

@@ -127,6 +127,8 @@
 .m-table tr.total td { font-weight: 700; border-bottom: 0; }
 .m-table td small { color: var(--mist); font-size: 12px; margin-left: 6px; }
 .m-table .off { color: var(--mist); }
+.m-table th.l, .m-table td.l { text-align: left; }
+.m-table td .sub { display: block; color: var(--mist); font-size: 12px; margin-top: 3px; }
 .m-pos { color: var(--real); }
 .m-neg { color: var(--edge-neg); }
 .m-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
@@ -230,6 +232,7 @@
   <div class="m-folds">
     <details class="m-fold" id="f-record"><summary><span class="t">The record</span><span class="s" id="s-record"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-record"></div></details>
     <details class="m-fold" id="f-paper"><summary><span class="t">Paper markets earning their way</span><span class="s" id="s-paper"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-paper"></div></details>
+    <details class="m-fold" id="f-board"><summary><span class="t">Every priced row, graded</span><span class="s" id="s-board"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-board"></div></details>
     <details class="m-fold" id="f-clv"><summary><span class="t">Closing prices</span><span class="s" id="s-clv"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-clv"></div></details>
     <details class="m-fold" id="f-history"><summary><span class="t">Settled bets</span><span class="s" id="s-history"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-history"></div></details>
     <details class="m-fold" id="f-model"><summary><span class="t">Model record</span><span class="s" id="s-model"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-model"></div></details>
@@ -496,6 +499,80 @@ function paperBody(d) {
     <p class="m-note">The pick engine journals these at €10 on paper. A market earns real stakes at ${N.esc(bar.min_settled)} settled with a positive return, z of ${N.esc(bar.min_z)} or more and a positive closing-line value once ${N.esc(bar.min_clv_n)} closes exist.${d.paper_markets_hidden_1x2 ? ` The ${d.paper_markets_hidden_1x2} 1X2 paper markets are not listed: the 1X2 is display-only.` : ''}</p>`;
 }
 
+// The priced-row board (d.paper_board): every row the pick engine priced in the
+// last hours before a kickoff, kept and graded. One fold, one view at a time.
+// Every count is the table's, read at this request; a missing number is an
+// empty cell.
+let boardView = 'open', boardShown = 12;
+const BOARD_VIEWS = [['open', 'Open now'], ['record', 'Record'], ['calibration', 'Calibration']];
+const XI_WORDS = {confirmed: 'official XI', predicted: 'predicted XI', recent: 'last XI'};
+function rate(x, d = 0) { return N.has(x) ? `${N.pct(x, d)}%` : ''; }
+function roiCell(p) {
+  if (!p || !N.has(p.roi_pct)) return '';
+  return `<span class="${tone(p.roi_pct)}">${pctSigned(p.roi_pct)}</span>${N.has(p.se_pp) ? `<small>± ${N.esc(p.se_pp)}</small>` : ''}`;
+}
+function zCell(p) { return p && N.has(p.z) ? N.signed(p.z, 2) : ''; }
+function onMatches(n) { return N.has(n) ? `<small>${N.esc(n)} ${n === 1 ? 'match' : 'matches'}</small>` : ''; }
+function whyOutside(r) { return r.in_band ? '' : `<small>${r.overconfident ? 'above the cap' : r.longshot ? 'long shot' : 'under the band'}</small>`; }
+
+function boardOpen(b) {
+  const rows = b.open || [];
+  if (!rows.length) return `<div class="n-state">No player row with a positive edge is open. Rows are recorded in the last ${N.esc(b.window_h)} hours before a kickoff.</div>`;
+  const tr = r => `<tr><td>${N.esc(r.player)}<small>${N.esc(r.team || '')}</small><span class="sub">${N.esc(r.bet_type)} · ${N.esc(r.selection)} · ${N.esc(shortMatch(r.match))} in <span data-until="${N.esc(r.kickoff_utc)}"></span></span></td>
+    <td class="num">${rate(r.model_prob)}</td><td class="num wide">${N.has(r.fair_odds) ? N.esc(r.fair_odds) : ''}</td>
+    <td class="l">${N.priceStamp({odds: r.odds, books: r.n_books, source: r.book, priced_at: r.priced_at, takeable: r.takeable, why_not: r.why_not_takeable})}</td>
+    <td class="num ${tone(r.edge_pct)}">${pctSigned(r.edge_pct)}${whyOutside(r)}</td>
+    <td>${N.tierChip(r.tier, N.has(r.skill) ? `Walk-forward skill ${r.skill}` : '')}</td>
+    <td class="wide">${N.esc(XI_WORDS[r.lineup] || '')}${r.lineup !== 'confirmed' && N.has(r.start_prob) ? `<small>starts ${rate(r.start_prob)}</small>` : ''}</td></tr>`;
+  const more = rows.length - boardShown;
+  return `<table class="m-table"><thead><tr><th>Player</th><th>Ours</th><th class="wide">Fair odds</th><th class="l">Price</th><th>Edge</th><th>Tier</th><th class="wide">Line-up</th></tr></thead>
+      <tbody>${rows.slice(0, boardShown).map(tr).join('')}</tbody></table>
+    ${more > 0 ? `<div class="m-more"><button class="n-chip" type="button" data-act="board-more">Show ${Math.min(12, more)} more of ${more}</button></div>` : ''}
+    <p class="m-note">Paper only: nothing here is staked. Best first by the pick engine’s own order (inside the band, then the measured tier, then the edge). The edge is our probability against the best price on offer; whether that price can still be taken is asked now.</p>`;
+}
+
+function boardRecord(b) {
+  const ms = b.markets || [];
+  if (!ms.length) return '<div class="n-state">No recorded row has been graded yet.</div>';
+  const bar = b.bar || {};
+  const tr = m => {
+    const r = m.record || {}, p = (r.policies || {}).in_band || {}, g = m.gate || {};
+    return `<tr><td>${N.esc(m.name)}<small>${m.player_market ? 'player' : 'match'}</small></td>
+      <td class="num">${N.esc(r.rows ?? '')}${onMatches(r.fixtures)}</td>
+      <td class="num">${rate(r.hit_rate, 1)}</td><td class="num wide">${rate(r.mean_model_prob, 1)}</td>
+      <td class="num">${N.esc(p.rows ?? '')}</td><td class="num">${roiCell(p)}</td><td class="num">${zCell(p)}</td>
+      <td class="l wide">${N.esc(g.distance || (g.status === 'promoted' ? 'promoted' : ''))}</td></tr>`;
+  };
+  const pol = Object.entries(((b.players || {}).policies) || {}).map(([k, p]) => `<tr><td>${N.esc((b.policies || {})[k] || k)}</td>
+      <td class="num">${N.esc(p.rows ?? '')}${onMatches(p.fixtures)}</td><td class="num wide">${N.esc(p.families ?? '')}</td>
+      <td class="num">${roiCell(p)}</td><td class="num">${zCell(p)}</td></tr>`).join('');
+  return `<table class="m-table"><thead><tr><th>Market</th><th>Graded rows</th><th>Landed</th><th class="wide">Model said</th><th>In band</th><th>Return</th><th>z</th><th class="l wide">Paper journal against the bar</th></tr></thead>
+      <tbody>${ms.map(tr).join('')}</tbody></table>
+    ${pol ? `<table class="m-table"><thead><tr><th>One unit on every player row with</th><th>Rows</th><th class="wide">Outcomes</th><th>Return</th><th>z</th></tr></thead><tbody>${pol}</tbody></table>` : ''}
+    <p class="m-note"><b>These rows are a measurement, not bets.</b> The return is one unit a row at the recorded price. Every z counts a match once: the rows of one match are won and lost together, and the lines of one player’s count are one outcome. What earns real stakes is the paper journal’s record on the right: ${N.esc(bar.min_settled)} settled, a positive return and z of ${N.esc(bar.min_z)} or more.${b.hidden ? ` The ${N.esc(b.hidden)} 1X2 markets are not listed: the 1X2 is display-only.` : ''}</p>`;
+}
+
+function boardCalibration(b) {
+  const pl = b.players || {}, rel = pl.reliability || [];
+  if (!rel.length) return '<div class="n-state">No player row has been graded yet.</div>';
+  const tr = r => `<tr><td>${rate(r.from)} to ${rate(r.to)}</td><td class="num">${N.esc(r.rows)}${onMatches(r.fixtures)}</td>
+    <td class="num">${rate(r.mean_model_prob, 1)}</td><td class="num">${rate(r.hit_rate, 1)}</td></tr>`;
+  const v = pl.vs_fair_price || pl.vs_raw_price, fair = !!pl.vs_fair_price;
+  const versus = v ? ` On ${N.esc(v.rows)} rows the model’s Brier score is ${N.esc(v.brier_model)} against ${N.esc(v.brier_price)} for ${fair ? 'the price with the margin taken out' : 'one over the price, the book’s margin left in (player lines are priced on one side only)'}${N.has(v.brier_z) ? `, z ${N.signed(v.brier_z, 2)} with a match as the unit; below zero the model is the closer one` : ''}.` : '';
+  return `<table class="m-table"><thead><tr><th>We said</th><th>Player rows</th><th>On average</th><th>Landed</th></tr></thead><tbody>${rel.map(tr).join('')}</tbody></table>
+    <p class="m-note">Every graded player row, by the probability we gave it.${versus}</p>`;
+}
+
+function boardBody(d) {
+  const b = d.paper_board;
+  if (!b) return '<div class="n-state" data-kind="error"><b>No board</b>The priced-row board could not be built.</div>';
+  if (b.problem) return `<div class="n-state" data-kind="error"><b>The priced-row table could not be read</b>${N.esc(b.problem)}</div>`;
+  if (!b.table) return `<div class="n-state">No priced row is on file yet. The pick engine records them in the last ${N.esc(b.window_h)} hours before a kickoff.</div>`;
+  const chips = BOARD_VIEWS.map(([k, label]) => `<button class="n-chip" type="button" data-act="board-view" data-v="${k}" aria-pressed="${boardView === k}">${label}</button>`).join('');
+  const body = boardView === 'record' ? boardRecord(b) : boardView === 'calibration' ? boardCalibration(b) : boardOpen(b);
+  return `<div class="m-chips" role="group" aria-label="Which view of the priced rows">${chips}</div>${body}`;
+}
+
 function clvBody(d) {
   const c = d.clv || {};
   if (!c.n) return '<div class="n-state">No bet carries a closing price yet.</div>';
@@ -532,6 +609,15 @@ function modelBody(d) {
     ${rows.length ? `<table class="m-table"><thead><tr><th>Market</th><th>Graded</th><th>Hit rate</th><th>Base rate</th></tr></thead><tbody>${rows.map(tr).join('')}</tbody></table>` : '<div class="n-state">Nothing graded yet.</div>'}`;
 }
 
+function boardSummary(b) {
+  if (!b) return 'could not be built';
+  if (b.problem) return 'the table could not be read';
+  const t = b.table;
+  if (!t) return 'nothing recorded yet';
+  const open = (b.open || []).length;
+  return `${open} open now · ${t.graded} graded on ${t.fixtures_graded} ${t.fixtures_graded === 1 ? 'match' : 'matches'}`;
+}
+
 function foldSummaries(d) {
   const r = d.record || {}, c = d.clv || {}, bar = (d.bars || {}).bar || {}, p = d.paper_markets || [];
   const best = p.reduce((a, m) => Math.max(a, (m.paper || {}).n || 0), 0);
@@ -539,6 +625,7 @@ function foldSummaries(d) {
   return {
     record: N.has(r.roi_pct) ? `${r.n} settled · ROI ${pctSigned(r.roi_pct)} ± ${r.roi_se_pp}` : 'nothing settled',
     paper: p.length ? `${p.length} markets · closest ${best} of ${bar.min_settled}` : 'none on file',
+    board: boardSummary(d.paper_board),
     clv: c.n ? `${pctSigned(c.avg_pct, 2)} over ${c.n} · ${c.sourced_n} name a source` : 'no closing price yet',
     history: last ? `${(d.history || []).length} · last ${dayOf(last.date)}` : 'none yet',
     model: `display only · ${(d.model_record || {}).n_matches ?? 0} matches graded`,
@@ -570,6 +657,7 @@ function renderMoney(d) {
   for (const k of Object.keys(s)) N.patch(N.$(`#s-${k}`), N.esc(s[k]));
   N.patch(N.$('#b-record'), recordBody(d));
   N.patch(N.$('#b-paper'), paperBody(d));
+  N.patch(N.$('#b-board'), boardBody(d));
   N.patch(N.$('#b-clv'), clvBody(d));
   N.patch(N.$('#b-history'), historyBody(d));
   N.patch(N.$('#b-model'), modelBody(d));
@@ -644,6 +732,8 @@ N.$('.m-folds').addEventListener('click', e => {
   if (b.dataset.act === 'markets') { showAllMarkets = !showAllMarkets; N.patch(N.$('#b-record'), recordBody(lastData)); }
   if (b.dataset.act === 'scope') { historyScope = b.dataset.v; historyShown = 20; N.patch(N.$('#b-history'), historyBody(lastData)); }
   if (b.dataset.act === 'more') { historyShown += 20; N.patch(N.$('#b-history'), historyBody(lastData)); }
+  if (b.dataset.act === 'board-view') { boardView = b.dataset.v; boardShown = 12; N.patch(N.$('#b-board'), boardBody(lastData)); N.tick(); }
+  if (b.dataset.act === 'board-more') { boardShown += 12; N.patch(N.$('#b-board'), boardBody(lastData)); N.tick(); }
 });
 
 const feed = N.live({url: '/api/money', render: renderMoney, onError: renderError});

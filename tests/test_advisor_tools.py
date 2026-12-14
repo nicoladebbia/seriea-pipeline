@@ -87,7 +87,6 @@ def fixture_on_file(tmp_path, monkeypatch):
     monkeypatch.setattr(advisor, "DATA_DIR", tmp_path)
     monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)  # the season's clubs: never the live tree's
     monkeypatch.setattr(match_timing, "get_current_season", lambda: "2026-2027")
-    monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
     monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")
     (tmp_path / "predictions.json").write_text(
         json.dumps(
@@ -98,19 +97,16 @@ def fixture_on_file(tmp_path, monkeypatch):
             }
         )
     )
-    (tmp_path / "backtest.json").write_text(
-        json.dumps(
-            {
-                "gate": {
-                    "starter": {
-                        "goalscorer": {"passed": True, "skill": 0.05},
-                        "assists": {"passed": False, "skill": 0.01},
-                    },
-                    "sub": {"goalscorer": {"passed": False, "skill": 0.0}, "assists": {"passed": False, "skill": 0.0}},
-                }
-            }
-        )
-    )
+    gate = {
+        "starter": {
+            "goalscorer": {"passed": True, "skill": 0.05},
+            "assists": {"passed": False, "skill": 0.01},
+        },
+        "sub": {"goalscorer": {"passed": False, "skill": 0.0}, "assists": {"passed": False, "skill": 0.0}},
+        "thin": {},
+    }
+    # the gate of the fit in use, as the engine hands it over
+    monkeypatch.setattr("scripts.betting.player_predictions.floors_gates", lambda: (gate, {}))
     rows = []
     for i, (goals, shots) in enumerate([(1, 3), (0, 2), (2, 5), (1, 1)]):
         rows.append(("2026-2027", f"2026-09-{10 + i:02d}", "Inter", 1, 90.0, goals, 0, shots, 0.5))
@@ -140,7 +136,7 @@ def test_scorers_are_the_measured_engines_with_their_tier(fixture_on_file, monke
     home = out["home_scorers"]
     assert [p["name"] for p in home] == ["First Striker", "Bench Man", "New Signing"]
     first, bench, new = home
-    # the tier is the backtest file's: passed in this role, a blend, a base rate
+    # the tier is the gate's of the fit in use: passed in this role, a blend, a base rate
     assert (first["goal_prob"], first["goal_tier"]) == (0.40, "A")
     assert first["assist_tier"] == "B"
     assert bench["goal_tier"] == "B"
@@ -215,7 +211,7 @@ def record(pages, tmp_path, monkeypatch):  # noqa: F811 - the imported fixture, 
     monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)  # the season's clubs: never the live tree's
     monkeypatch.setattr(match_timing, "get_current_season", lambda: "2026-2027")
     monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path / "upcoming")
-    monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
+    monkeypatch.setattr("scripts.betting.player_predictions.floors_gates", lambda: ({}, {}))
     monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")
     (tmp_path / "upcoming").mkdir()
 

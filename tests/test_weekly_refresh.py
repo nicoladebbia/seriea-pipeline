@@ -393,35 +393,23 @@ def _floors(monkeypatch, *, starter_gate: dict, sub_gate: dict, halves_gate: dic
 
     calls: list[str] = []
 
-    def load_player_data(*_a, **_k):
-        calls.append("load")
-        return "frame"
-
-    def build_player_features(_frame):
-        calls.append("features")
-        return "feat"
-
-    monkeypatch.setattr(floors, "load_player_data", load_player_data)
-    monkeypatch.setattr(floors, "build_player_features", build_player_features)
-
-    def validate(pms=None, **kw):
-        calls.append(f"validate:{pms}")
+    def train(*_a, **_k):
+        calls.append("train")
         return {
-            "test_seasons": list(seasons),
-            "markets": {"starter": dict(starter_gate), "sub": dict(sub_gate)},
-            "gate": {"starter": starter_gate, "sub": sub_gate},
+            "backtest": {
+                "test_seasons": list(seasons),
+                "markets": {"starter": dict(starter_gate), "sub": dict(sub_gate)},
+                "gate": {"starter": starter_gate, "sub": sub_gate},
+            },
+            "halves": {"gate": halves_gate},
+            "model": {"trained_through": "2026-05-24"},
         }
 
-    def validate_halves(pms=None, **kw):
-        calls.append(f"halves:{pms}")
-        return {"gate": halves_gate}
-
-    monkeypatch.setattr(floors, "validate", validate)
-    monkeypatch.setattr(floors, "validate_halves", validate_halves)
+    monkeypatch.setattr(floors, "train", train)
     return calls
 
 
-def test_player_floors_scores_both_backtests_on_one_frame_and_says_what_passed(monkeypatch):
+def test_player_floors_fits_the_model_once_and_says_what_passed(monkeypatch):
     yes, no = {"passed": True, "skill": 0.05}, {"passed": False, "skill": 0.001}
     calls = _floors(
         monkeypatch,
@@ -430,17 +418,29 @@ def test_player_floors_scores_both_backtests_on_one_frame_and_says_what_passed(m
         halves_gate={"shots_o05": yes},
     )
     result = rwd.step_player_floors()
-    assert calls == ["load", "features", "validate:feat", "halves:feat"]
+    assert calls == ["train"]
     assert result == StepResult(
         True,
-        "seasons 2024-2025 to 2025-2026: 1/2 markets pass for a starter, 0/1 for a substitute, 1/1 per half",
+        "seasons 2024-2025 to 2025-2026: 1/2 markets pass for a starter, 0/1 for a substitute, 1/1 per half; "
+        "fitted through 2026-05-24",
     )
 
 
 def test_player_floors_with_nothing_scored_has_failed(monkeypatch):
     _floors(monkeypatch, starter_gate={}, sub_gate={}, halves_gate={}, seasons=())
     result = rwd.step_player_floors()
-    assert not result.ok and "enough rated starters" in result.detail
+    assert not result.ok and "enough starters" in result.detail
+
+
+def test_a_fit_that_is_not_a_model_fails_the_step_and_says_the_old_one_stays(monkeypatch):
+    from scripts.betting import player_predictions as floors
+
+    def train(*_a, **_k):
+        raise floors.PlayerModelUnfit("the starter model of goals has 3 trees")
+
+    monkeypatch.setattr(floors, "train", train)
+    result = rwd.step_player_floors()
+    assert not result.ok and "stays in use" in result.detail and "3 trees" in result.detail
 
 
 def test_goal_timing_retakes_the_simulators_files_and_fails_when_the_gate_cannot_be_taken(monkeypatch):

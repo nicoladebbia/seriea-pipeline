@@ -117,6 +117,7 @@ Below:
 - **Closing-line value,** with its honesty note.
 - **Bet history,** paged.
 - **Model record (display models, no money).** The `/api/track-record` table, compact.
+- **Every priced row, graded** (`paper_board`, one fold, three chips). Open now: the player rows of fixtures still to play with a positive edge, best first (our probability, fair odds, the price with its book and age, takeable or not, tier, line-up basis). Record: per market the graded rows beside its paper record against the bar, and the three policies' return with its SE and z (the fixture as the unit). Calibration: what we said against what happened.
 
 Feeds:
 
@@ -126,6 +127,7 @@ Feeds:
 - `/api/analytics` (`ledger.get_metrics()`).
 - `/api/track-record`.
 - `/api/analytics/export`.
+- `scripts/betting/priced_rows.board` (the priced-row table, read at the request; no route of its own).
 
 ### League `/league`: "Where does everyone stand?"
 

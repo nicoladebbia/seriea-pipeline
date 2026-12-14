@@ -691,6 +691,18 @@ def _promotion_state_isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _priced_rows_isolated(tmp_path, monkeypatch):
+    """Every T-30 slate build (``picks.build_picks(journal=True)``) records its
+    priced rows and every settling run grades them: a test that drives either
+    must never write the live table or its report, nor grade against it."""
+    from scripts.betting import priced_rows as _pr
+
+    monkeypatch.setattr(_pr, "PRICED_ROWS_PATH", tmp_path / "priced_rows.parquet")
+    monkeypatch.setattr(_pr, "REPORT_PATH", tmp_path / "priced_rows_report.json")
+    _pr._CACHE.clear()
+
+
+@pytest.fixture(autouse=True)
 def _served_replay_isolated(tmp_path, monkeypatch):
     """The trainers leave out the columns data/monitoring/served_replay.json
     names (ml.feature_selection.unserved_columns), and the health check writes
