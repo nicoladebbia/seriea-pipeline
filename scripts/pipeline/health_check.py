@@ -1472,6 +1472,223 @@ def check_services_run_the_code_on_disk(now: float | None = None) -> Dict:
             "detail": "; ".join(waiting) or f"{len(service_code.SERVICES)} services run the code on disk"}
 
 
+CODE_SYNC_HELD_MAX_H = 3.0         # a session's work in hand is hours; longer and a push is simply not arriving
+CODE_SYNC_FETCH_MAX_H = 6.0        # one failed fetch is a network blip; six hours of them is a login or a remote
+CODE_SYNC_SILENT_MAX_MIN = 30      # the job starts every five minutes
+REMOTE_CONTROL_SILENT_MAX_MIN = 30  # so does the Remote Control keeper
+
+
+def check_remote_control(now: datetime | None = None, state_path: Path | None = None) -> Dict:
+    """Is the Claude session a person drives from another place still there?
+
+    ``scripts.pipeline.remote_control`` (launchd job ``remote-control``, every
+    five minutes) keeps a ``claude remote-control`` session of this project up
+    in tmux and starts it again after a reboot. With the owner an ocean away
+    that session is how the code on this machine is worked on, and nothing
+    else says when it is gone: a session that has to be started again cycle
+    after cycle (Claude signed out), no tmux, or a keeper that has stopped
+    running. A machine where the keeper never ran (the job is not installed:
+    `check_launchd_plists` says that) and one where it is switched off are OK.
+    """
+    from scripts.pipeline import remote_control
+
+    now = now or datetime.now(UTC)
+    held = remote_control.read_state(state_path)
+    if not held:
+        return {"status": "OK", "detail": "the keeper has not run on this machine", "state": None}
+    state, detail = str(held.get("state")), str(held.get("detail") or "")
+    look = remote_control.look_hint()  # the keeper's own tmux server, not the default one
+    try:
+        checked = datetime.fromisoformat(str(held.get("checked_at")))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=UTC)
+        silent_min = (now - checked).total_seconds() / 60
+    except ValueError:
+        silent_min = None
+    if silent_min is None or silent_min > REMOTE_CONTROL_SILENT_MAX_MIN:
+        ago = "an unreadable time" if silent_min is None else f"{silent_min:.0f} min"
+        return {"status": "WARNING", "state": state,
+                "detail": f"the keeper last looked {ago} ago (it runs every five minutes); the session was "
+                          f"'{state}' then. `python scripts/utils/install_launchd.py --status` says whether the "
+                          f"job is loaded. {look}"}
+    if state in (remote_control.UP, remote_control.STARTED, remote_control.OFF):
+        return {"status": "OK", "detail": detail, "state": state}
+    if state == remote_control.NO_TMUX or look in detail:  # nothing to attach to without tmux
+        return {"status": "WARNING", "detail": detail, "state": state}
+    return {"status": "WARNING", "detail": f"{detail}. {look}", "state": state}
+
+
+def check_code_sync(now: datetime | None = None, state_path: Path | None = None,
+                    plist: Path | None = None, lock_path: Path | None = None) -> Dict:
+    """Does a push to GitHub reach this machine?
+
+    ``scripts.pipeline.code_sync`` (launchd job ``code-sync``, every five
+    minutes) fetches ``origin/main``, tests the new commit in a worktree of
+    its own and fast-forwards this checkout only when the suite passed here.
+    Its two cards say "live" and "not applied"; everything in between is said
+    here and nowhere else: a push that has waited CODE_SYNC_HELD_MAX_H behind
+    a checkout on another branch or with work in hand, a ``main`` that
+    diverged from the remote's (nothing is forced: a person decides), a
+    commit that failed its tests (for as long as it is what ``origin/main``
+    offers), a fetch that has failed for CODE_SYNC_FETCH_MAX_H, a commit that
+    passed and could not be applied, packages left in the environment by a
+    commit that is not running, a merge nobody could confirm, and a job that
+    has completed no cycle for CODE_SYNC_SILENT_MAX_MIN.
+
+    A cycle with a suite to run is silent for minutes. Whether one is running
+    is asked of its lock (``code_sync.cycle_running``), never guessed from a
+    clock: a marker with nobody holding the lock is a cycle that was killed.
+    Each problem is a line of its own in the report (``problems``): two joined
+    into one sentence changed the report's key for both when either ended.
+
+    A machine the job is not installed on (no plist in ~/Library/LaunchAgents:
+    the laptop the code is written on) has nothing to report.
+    """
+    from scripts.pipeline import code_sync
+
+    now = now or now_utc()
+    plist = Path(plist) if plist else (Path.home() / "Library" / "LaunchAgents"
+                                       / f"com.seriea-pipeline.{code_sync.JOB}.plist")
+    try:
+        installed_at = datetime.fromtimestamp(plist.stat().st_mtime, tz=UTC)
+    except FileNotFoundError:
+        return {"status": "OK", "installed": False,
+                "detail": "the code-sync job is not installed on this machine: a push to GitHub is not brought "
+                          "here by itself"}
+    except OSError as e:
+        return {"status": "WARNING", "installed": None,
+                "detail": f"{plist.name} could not be looked at ({type(e).__name__}: {e})"}
+
+    def out(status: str, detail: str, **more) -> Dict:
+        return {"status": status, "detail": detail, "installed": True, **more}
+
+    def ago(since: datetime) -> str:
+        minutes = max(0.0, (now - since).total_seconds() / 60)
+        return f"{minutes:.0f} min" if minutes < 120 else f"{minutes / 60:.1f}h"
+
+    logs = "logs/launchd-code-sync-err.log"
+    try:
+        state = code_sync.read_state(state_path)
+    except code_sync.StateUnreadable as e:
+        return out("WARNING", f"what the last cycle found cannot be read: {e}")
+    if state is None:
+        if now - installed_at <= timedelta(minutes=CODE_SYNC_SILENT_MAX_MIN):
+            return out("OK", f"installed {ago(installed_at)} ago, no cycle completed yet")
+        return out("WARNING", f"the job is installed and has never completed a cycle (see {logs})")
+
+    def marker(of: dict) -> dict | None:
+        return of.get("in_progress") if isinstance(of.get("in_progress"), dict) else None
+
+    running = marker(state)
+    if running and not code_sync.cycle_running(lock_path):
+        # nobody holds the lock. A cycle that ended between the read and the question has
+        # written its verdict by now; a marker that is still there is of a cycle that died.
+        try:
+            state = code_sync.read_state(state_path) or state
+        except code_sync.StateUnreadable as e:
+            return out("WARNING", f"what the last cycle found cannot be read: {e}")
+        running = marker(state)
+        if running:
+            began = code_sync.parse_time(running.get("since"))
+            step = str(running.get("step") or "testing")
+            left = (" Production's packages may be part old and part new: "
+                    "`uv pip install --python .venv/bin/python -e \".[dev,ai]\"` makes them whole"
+                    if step.startswith("installing") else "")
+            return out("WARNING", f"the cycle on {code_sync.short(running.get('sha'))} that began "
+                                  f"{ago(began) + ' ago' if began else 'at a time not kept'} ended without a verdict "
+                                  f"while {step}: killed, or it crashed (see {logs}).{left}",
+                       verdict=str(state.get("verdict") or ""))
+    verdict = str(state.get("verdict") or "")
+    last = code_sync.parse_time(state.get("last_cycle_at"))
+    if running:
+        began = code_sync.parse_time(running.get("since"))
+        step = str(running.get("step") or "testing")
+        doing = f"{step}: {code_sync.short(running.get('sha'))}, for {ago(began) if began else 'a time not kept'}"
+        if began and (now - began).total_seconds() > code_sync.CYCLE_MAX_S:
+            return out("WARNING", f"a cycle is still running, longer than every limit of its steps together "
+                                  f"({doing}; see {logs})", verdict=verdict)
+        return out("OK", doing, verdict="testing")
+    if last is None or now - last > timedelta(minutes=CODE_SYNC_SILENT_MAX_MIN):
+        when = f"for {ago(last)}" if last else "that its state file dates"
+        return out("WARNING", f"the job has completed no cycle {when} (it starts every five minutes; see {logs})",
+                   verdict=verdict)
+
+    problems, notes = [], []
+    reason = str(state.get("reason") or "no reason kept")
+    failed = state.get("failed") if isinstance(state.get("failed"), dict) else None
+    if failed:
+        tests = [str(t) for t in failed.get("failing_tests") or []]
+        if failed.get("timed_out"):
+            why = "its tests did not finish in time"
+        elif tests:
+            why = f"it failed {tests[0]}" + (f" and {len(tests) - 1} more" if len(tests) > 1 else "")
+        else:
+            why = "its tests did not pass (no failing test was named: see output_tail in the state file)"
+        problems.append(f"the last push ({code_sync.short(failed.get('sha'))}, \"{failed.get('subject')}\") was not "
+                        f"applied: {why}. This machine keeps running "
+                        f"{code_sync.short(state.get('head')) or 'the version before it'}; push a fix, or "
+                        "`python -m scripts.pipeline.code_sync --retry` when the failure was this machine's")
+
+    def waited(key: str) -> float:
+        since = code_sync.parse_time(state.get(key))
+        return (now - since).total_seconds() / 3600 if since else 0.0
+
+    if verdict == code_sync.HELD:
+        hours = waited("held_since")
+        if hours > CODE_SYNC_HELD_MAX_H:
+            problems.append(f"a push has waited {hours:.1f}h: {reason}")
+        else:
+            notes.append(f"a push is waiting: {reason}")
+    elif verdict == code_sync.DIVERGED:
+        problems.append(f"{reason} (diverged for {waited('diverged_since'):.1f}h: a person decides which side stands)")
+    elif verdict == code_sync.FETCH_ERROR:
+        hours = waited("fetch_error_since")
+        if hours > CODE_SYNC_FETCH_MAX_H:
+            problems.append(f"GitHub could not be asked for {hours:.1f}h: {reason}")
+        else:
+            notes.append(f"the last fetch failed ({reason})")
+    elif verdict == code_sync.ERROR:
+        if waited("error_since") * 60 > CODE_SYNC_SILENT_MAX_MIN:
+            problems.append(f"git could not be asked about this checkout for {waited('error_since'):.1f}h: {reason}")
+        else:
+            notes.append(f"git could not be asked ({reason})")
+    elif verdict in (code_sync.MERGE_FAILED, code_sync.INSTALL_FAILED, code_sync.TEST_ERROR):
+        problems.append(f"{reason}. Tried again every {code_sync.RETRY_AFTER_MIN} min")
+    elif verdict == code_sync.MOVED:
+        notes.append(reason)
+    elif verdict == code_sync.AHEAD:
+        notes.append(reason)
+    elif verdict not in (code_sync.UP_TO_DATE, code_sync.LIVE, code_sync.TESTS_FAILED):
+        problems.append(f"the state file holds a verdict this check does not know ({verdict or 'none'})")
+
+    left = state.get("packages_left") if isinstance(state.get("packages_left"), dict) else None
+    if left and left.get("in_part"):
+        problems.append(f"the environment may hold packages of {code_sync.short(left.get('sha'))}, a commit that is "
+                        f"not running: {left.get('why')}. The next push that lands replaces them; until then "
+                        "`uv pip install --python .venv/bin/python -e \".[dev,ai]\"` puts back what this checkout "
+                        "asks for, and `python -m scripts.pipeline.code_sync --retry` forgets this")
+    elif left:
+        problems.append(f"the environment holds the packages of {code_sync.short(left.get('sha'))}, a commit that is "
+                        f"not running: they were installed for it and could not be put back ({left.get('why')}). "
+                        "Once put right, `python -m scripts.pipeline.code_sync --retry` forgets this")
+    undone = state.get("unfinished") if isinstance(state.get("unfinished"), dict) else None
+    if undone:
+        # no cycle is running, and the last one could not say what the one before it did
+        problems.append(f"the cycle that was applying {code_sync.short(undone.get('sha'))} ended before it said "
+                        "whether the merge landed, and git has not answered since: this machine may be running "
+                        "that commit with no record and no card. The first cycle that can ask git says which")
+    live = state.get("live") if isinstance(state.get("live"), dict) else None
+    if live and live.get("note"):
+        problems.append(f"{code_sync.short(live.get('new'))} is live, and {live.get('note')}: "
+                        "`uv pip install --python .venv/bin/python --no-deps -e .` makes it, then "
+                        "`python -m scripts.pipeline.code_sync --retry` forgets this")
+
+    if problems:
+        return out("WARNING", "; ".join(problems), verdict=verdict, problems=problems)
+    return out("OK", "; ".join(notes) or f"this machine runs origin/main ({code_sync.short(state.get('head'))}), "
+                                         f"asked {ago(last)} ago", verdict=verdict)
+
+
 def _launchctl_read(argv):
     """Run one read-only launchctl query. A launchctl that cannot be run is a
     failed query (exit 127), which the caller reads as "could not ask"."""
@@ -3167,6 +3384,8 @@ def run_health_check() -> Dict:
         "live_loop": check_live_loop(),
         "live_engine": check_live_engine(),
         "services_code": check_services_run_the_code_on_disk(),
+        "code_sync": check_code_sync(),
+        "remote_control": check_remote_control(),
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
@@ -3284,6 +3503,13 @@ def run_health_check() -> Dict:
     services = result.get("services_code", {})
     if services.get("status") == "WARNING":
         issues.append(("WARNING", f"Always-on processes: {services.get('detail')}"))
+    remote = result.get("remote_control", {})
+    if remote.get("status") == "WARNING":
+        issues.append(("WARNING", f"Remote Control session: {remote.get('detail')}"))
+    sync = result.get("code_sync", {})
+    if sync.get("status") == "WARNING":
+        for problem in sync.get("problems") or [sync.get("detail")]:
+            issues.append(("WARNING", f"Code sync: {problem}"))
 
     disk = result.get("disk_space", {})
     if disk.get("status") == "CRITICAL":
