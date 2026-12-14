@@ -1729,6 +1729,7 @@ _FLOOR_DISPLAY_MARKETS = [
     "fouled_o05",
     "goalscorer",
     "assists",
+    "carded",
 ]
 # The markets a player's collapsed row may lead with.
 _FLOOR_HEADLINE_MARKETS = [
@@ -1763,7 +1764,9 @@ def _attach_player_floors(proj_by_match: dict) -> None:
 
     # What each market is worth in each role: the engine's own walk-forward
     # file, read here as the match page reads it (no file, no tier above C).
-    floors_gate = (_load_json(DATA_DIR / "models" / "player_floors" / "backtest.json", {}) or {}).get("gate") or {}
+    from scripts.betting.player_predictions import floors_gates as _floors_gates
+
+    floors_gate, _ = _floors_gates()
     # Only grade HIT/MISS above this confidence — a 17% goal call that doesn't
     # hit is the model being RIGHT, not a miss (advisor). Below threshold we
     # show the neutral outcome (occurred / didn't), never a red ❌.
@@ -1826,6 +1829,7 @@ def _attach_player_floors(proj_by_match: dict) -> None:
             base_rates=base_rates,
             # graded against the result, so priced on what was known before it
             as_of=played_on if is_past else None,
+            date=proj.get("date"),
         )
 
         def _grade(name, market_key, prob):
@@ -1905,7 +1909,8 @@ def _attach_player_floors(proj_by_match: dict) -> None:
                 f"Priced on what the record held before the match · {src}. "
                 "HIT / MISS only on calls of 55% or more (a 17% call that does not land is not a miss)."
                 if is_past
-                else f"Each player's own rate over his earlier matches, given his role · {src}. Display only."
+                else f"The player model's number for each man in his role, from the record before the match · {src}. "
+                "Display only."
             ),
         }
 

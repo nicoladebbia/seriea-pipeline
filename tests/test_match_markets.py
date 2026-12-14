@@ -195,6 +195,33 @@ def test_a_row_priced_at_the_positions_base_rate_is_tier_c_whatever_the_market()
     assert row["tier"] == "C" and row["basis"] == "position_base" and row["skill"] is None
 
 
+def test_a_thin_history_reads_the_gate_of_thin_histories():
+    """A man with a few matches on file is scored apart: the gate a regular's
+    row passed says nothing about him."""
+    from web.match_markets import _player_tier
+
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.108}},
+            "thin": {"starter": {"shots_o15": {"passed": False, "skill": 0.012}}, "sub": {}}}
+    regular = {"source": "model", "thin": False}
+    newcomer = {"source": "model", "thin": True}
+    assert _player_tier("shots_o15", regular, "starter", gate) == ("A", 0.108)
+    assert _player_tier("shots_o15", newcomer, "starter", gate) == ("B", 0.012)
+    assert _player_tier("shots_o15", newcomer, "sub", gate) == ("C", None)      # nobody measured it
+    assert _player_tier("shots_o15", newcomer, "starter", {"starter": gate["starter"]}) == ("C", None)
+
+
+def test_a_number_of_another_fit_does_not_carry_the_gates_verdict():
+    """The gate is of the fit in use. A played match priced by the fit before
+    it is B with no skill; one every fit on disk was trained through is not a
+    forecast at all."""
+    from web.match_markets import _player_tier
+
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.108}}}
+    assert _player_tier("shots_o15", {"source": "model_earlier"}, "starter", gate) == ("B", None)
+    assert _player_tier("shots_o15", {"source": "model_after"}, "starter", gate) == ("C", None)
+    assert _player_tier("shots_o15", {"source": "model_earlier"}, "starter", {}) == ("C", None)
+
+
 def test_missing_artifacts_degrade_to_empty_groups_and_are_named():
     out = _build(pred=None, goal_pred=None, ext=None, players=None)
     assert out["markets"] == [] and out["players"] == []
