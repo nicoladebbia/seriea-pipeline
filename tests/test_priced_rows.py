@@ -741,6 +741,7 @@ _BOARD_FUNCTIONS = (
     "rate",
     "roiCell",
     "zCell",
+    "onMatches",
     "whyOutside",
     "boardOpen",
     "boardRecord",
@@ -828,7 +829,7 @@ def test_the_money_page_draws_the_board_from_the_payload_alone(slate, tmp_path):
     assert out["graded"]["summary"] == f"0 open now · {graded['table']['graded']} graded on 2 matches"
     sot = next(m for m in graded["markets"] if m["key"] == "player_shots_on_target")
     assert sot["name"] in record and sot["gate"]["distance"] in record
-    assert f">{sot['record']['rows']}<small>1 matches" in record
+    assert f">{sot['record']['rows']}<small>1 match<" in record, "one match is not '1 matches'"
     in_band = sot["record"]["policies"]["in_band"]
     assert f"{abs(in_band['roi_pct']):.1f}%" in record and ">50<" not in record.replace("50 settled", "")
     for words in graded["policies"].values():

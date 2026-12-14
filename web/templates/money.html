@@ -512,6 +512,7 @@ function roiCell(p) {
   return `<span class="${tone(p.roi_pct)}">${pctSigned(p.roi_pct)}</span>${N.has(p.se_pp) ? `<small>± ${N.esc(p.se_pp)}</small>` : ''}`;
 }
 function zCell(p) { return p && N.has(p.z) ? N.signed(p.z, 2) : ''; }
+function onMatches(n) { return N.has(n) ? `<small>${N.esc(n)} ${n === 1 ? 'match' : 'matches'}</small>` : ''; }
 function whyOutside(r) { return r.in_band ? '' : `<small>${r.overconfident ? 'above the cap' : r.longshot ? 'long shot' : 'under the band'}</small>`; }
 
 function boardOpen(b) {
@@ -537,13 +538,13 @@ function boardRecord(b) {
   const tr = m => {
     const r = m.record || {}, p = (r.policies || {}).in_band || {}, g = m.gate || {};
     return `<tr><td>${N.esc(m.name)}<small>${m.player_market ? 'player' : 'match'}</small></td>
-      <td class="num">${N.esc(r.rows ?? '')}<small>${N.esc(r.fixtures ?? '')} matches</small></td>
+      <td class="num">${N.esc(r.rows ?? '')}${onMatches(r.fixtures)}</td>
       <td class="num">${rate(r.hit_rate, 1)}</td><td class="num wide">${rate(r.mean_model_prob, 1)}</td>
       <td class="num">${N.esc(p.rows ?? '')}</td><td class="num">${roiCell(p)}</td><td class="num">${zCell(p)}</td>
       <td class="l wide">${N.esc(g.distance || (g.status === 'promoted' ? 'promoted' : ''))}</td></tr>`;
   };
   const pol = Object.entries(((b.players || {}).policies) || {}).map(([k, p]) => `<tr><td>${N.esc((b.policies || {})[k] || k)}</td>
-      <td class="num">${N.esc(p.rows ?? '')}<small>${N.esc(p.fixtures ?? '')} matches</small></td><td class="num wide">${N.esc(p.families ?? '')}</td>
+      <td class="num">${N.esc(p.rows ?? '')}${onMatches(p.fixtures)}</td><td class="num wide">${N.esc(p.families ?? '')}</td>
       <td class="num">${roiCell(p)}</td><td class="num">${zCell(p)}</td></tr>`).join('');
   return `<table class="m-table"><thead><tr><th>Market</th><th>Graded rows</th><th>Landed</th><th class="wide">Model said</th><th>In band</th><th>Return</th><th>z</th><th class="l wide">Paper journal against the bar</th></tr></thead>
       <tbody>${ms.map(tr).join('')}</tbody></table>
@@ -554,7 +555,7 @@ function boardRecord(b) {
 function boardCalibration(b) {
   const pl = b.players || {}, rel = pl.reliability || [];
   if (!rel.length) return '<div class="n-state">No player row has been graded yet.</div>';
-  const tr = r => `<tr><td>${rate(r.from)} to ${rate(r.to)}</td><td class="num">${N.esc(r.rows)}<small>${N.esc(r.fixtures)} matches</small></td>
+  const tr = r => `<tr><td>${rate(r.from)} to ${rate(r.to)}</td><td class="num">${N.esc(r.rows)}${onMatches(r.fixtures)}</td>
     <td class="num">${rate(r.mean_model_prob, 1)}</td><td class="num">${rate(r.hit_rate, 1)}</td></tr>`;
   const v = pl.vs_fair_price || pl.vs_raw_price, fair = !!pl.vs_fair_price;
   const versus = v ? ` On ${N.esc(v.rows)} rows the model’s Brier score is ${N.esc(v.brier_model)} against ${N.esc(v.brier_price)} for ${fair ? 'the price with the margin taken out' : 'one over the price, the book’s margin left in (player lines are priced on one side only)'}${N.has(v.brier_z) ? `, z ${N.signed(v.brier_z, 2)} with a match as the unit; below zero the model is the closer one` : ''}.` : '';
