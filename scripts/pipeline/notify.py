@@ -646,6 +646,23 @@ def _telegram_configured() -> bool:
 _LAST_TELEGRAM_FAILURE = ""
 
 
+# The id Telegram gave the last card this thread sent (a text card's last chunk,
+# or a picture), None when it gave none: what a later correction edits.
+_tg_last = threading.local()
+
+# Telegram's limit on the caption of a picture.
+MAX_TG_CAPTION = 1024
+
+
+def _message_id_of(resp) -> int | None:
+    """The ``message_id`` in Telegram's answer to a send, or None when the
+    answer holds none (a stand-in response in a test, a body that is not JSON)."""
+    try:
+        return int(json.loads(resp.read().decode("utf-8"))["result"]["message_id"])
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
 def _telegram_refusal(code: int, body: str) -> str:
     """What Telegram said when it refused a send."""
     try:
@@ -681,15 +698,10 @@ def _notify_telegram(message: str, title: str, level: str = "info",
     if not token or not chat_id:
         return False
     _LAST_TELEGRAM_FAILURE = ""
+    _tg_last.message_id = None
 
-    emoji = _LEVEL_EMOJI.get(level, _LEVEL_EMOJI["info"])
-
-    if html:
-        # Message is already HTML-formatted from TgMsg builder
-        text = f"{emoji} <b>{_html_escape(title)}</b>\n{message}"
-    else:
-        # Legacy plain-text message — escape for HTML
-        text = f"{emoji} <b>{_html_escape(title)}</b>\n{_html_escape(message)}"
+    # the body as it is (a TgMsg builder's HTML) or escaped (a plain message)
+    text = _card_text(title, level, message if html else _html_escape(message))
 
     # Split long messages into chunks (Telegram limit: 4096 chars)
     MAX_TG_LEN = 4096
@@ -742,6 +754,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     if resp.status == 200:
                         chunk_ok = True
+                        _tg_last.message_id = _message_id_of(resp)
                         break
                     log.warning("Telegram returned HTTP %d (attempt %d)", resp.status, attempt + 1)
                     _LAST_TELEGRAM_FAILURE = f"Telegram answered {resp.status}"
@@ -777,6 +790,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     if resp.status == 200:
                         chunk_ok = True
+                        _tg_last.message_id = _message_id_of(resp)
                         log.info("Telegram chunk %d sent without HTML (fallback)", chunk_idx + 1)
             except Exception:
                 pass
@@ -789,6 +803,168 @@ def _notify_telegram(message: str, title: str, level: str = "info",
     return all_ok
 
 
+def _card_text(title: str, level: str, body_html: str) -> str:
+    """A card as Telegram is sent it: the level's mark and the title in bold,
+    then the body. One function for a text card, a picture's caption and an
+    edit of either, so a corrected card opens as the card it corrects did."""
+    emoji = _LEVEL_EMOJI.get(level, _LEVEL_EMOJI["info"])
+    head = f"{emoji} <b>{_html_escape(title)}</b>"
+    return f"{head}\n{body_html}" if body_html else head
+
+
+def _fit_caption(text: str) -> str:
+    """The text cut to a caption's length on a line end, so no tag is left
+    open; a first line too long by itself goes without its tags."""
+    if len(text) <= MAX_TG_CAPTION:
+        return text
+    import html as _html
+    import re as _re
+
+    room = MAX_TG_CAPTION - 2  # the line break and the ellipsis
+    lines = text.split("\n")
+    while len(lines) > 1 and len("\n".join(lines)) > room:
+        lines.pop()
+    cut = "\n".join(lines)
+    if len(cut) > room:
+        plain = _html.unescape(_re.sub(r"<[^>]+>", "", cut))
+        kept, used = [], 0
+        for char in plain:
+            used += len(_html_escape(char))
+            if used > room:
+                break
+            kept.append(_html_escape(char))
+        return "".join(kept) + "…"
+    return cut + "\n…"
+
+
+def _multipart(fields: dict, photo: bytes) -> tuple[bytes, str]:
+    """A multipart/form-data body: the fields, then the picture as ``photo``."""
+    import uuid as _uuid
+
+    boundary = f"----card{_uuid.uuid4().hex}"
+    kind = "png" if photo[:8] == b"\x89PNG\r\n\x1a\n" else "jpeg"
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        text = value if isinstance(value, str) else json.dumps(value)
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{text}\r\n'.encode()
+        )
+    parts.append(
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="card.{kind}"\r\n'
+            f"Content-Type: image/{kind}\r\n\r\n"
+        ).encode()
+        + photo
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _telegram_call(method: str, fields: dict, photo: bytes | None = None, timeout: float = 15.0) -> dict | None:
+    """One request to the Bot API for what a text card does not do: a picture
+    (``sendPhoto``) and a correction (``editMessageCaption`` / ``editMessageMedia``
+    / ``editMessageText``). The chat id is added here. Telegram's ``result`` when
+    it took the request, None otherwise, with its own words in
+    ``_LAST_TELEGRAM_FAILURE`` (never the request: the URL holds the token).
+
+    One try: a picture Telegram does not take is followed by the text card,
+    which has the retries, and an alert is not kept waiting for its picture.
+    An answer that does not come inside ``timeout`` is read as "not taken"
+    too: when Telegram had the upload and was slow to say so, the chat gets
+    the picture and the text. Twice is the cheaper failure; an alert lost to
+    its picture is the one this function exists to prevent.
+    """
+    global _LAST_TELEGRAM_FAILURE
+    if _sending_suppressed():
+        return None
+    token = _load_env_key("TELEGRAM_BOT_TOKEN")
+    chat_id = _load_env_key("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return None
+    _LAST_TELEGRAM_FAILURE = ""
+    payload = {"chat_id": chat_id, **fields}
+    if photo is None:
+        data, content_type = json.dumps(payload).encode("utf-8"), "application/json"
+    else:
+        data, content_type = _multipart(payload, photo)
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=data,
+        headers={"Content-Type": content_type},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            answer = json.loads(resp.read().decode("utf-8"))
+        if answer.get("ok"):
+            result = answer.get("result")
+            return result if isinstance(result, dict) else {}
+        _LAST_TELEGRAM_FAILURE = f"Telegram answered: {answer.get('description') or 'not ok'}"
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:200]
+        except OSError:
+            pass
+        _LAST_TELEGRAM_FAILURE = _telegram_refusal(e.code, body)
+    except urllib.error.URLError as e:
+        _LAST_TELEGRAM_FAILURE = f"Telegram could not be reached ({e.reason})"
+    except Exception as e:  # noqa: BLE001 - whatever the transport raises, the caller falls back to text
+        _LAST_TELEGRAM_FAILURE = f"the send raised {type(e).__name__}"
+    log.warning("Telegram %s failed: %s", method, _LAST_TELEGRAM_FAILURE)
+    return None
+
+
+def _notify_telegram_photo(photo: bytes, caption_html: str, title: str, level: str = "info",
+                           priority: str = PRIORITY_NORMAL, reply_markup: dict = None) -> int | None:
+    """Send a card as a picture with its text as the caption. Returns Telegram's
+    message id, or None when it was not sent (the caller then sends the text
+    card: the alert is never lost to its picture)."""
+    fields: dict = {"caption": _fit_caption(_card_text(title, level, caption_html)), "parse_mode": "HTML"}
+    if priority == PRIORITY_LOW:
+        fields["disable_notification"] = "true"
+    if reply_markup:
+        fields["reply_markup"] = reply_markup
+    result = _telegram_call("sendPhoto", fields, photo=photo)
+    if result is None:
+        return None
+    try:
+        return int(result["message_id"])
+    except (KeyError, TypeError, ValueError):
+        return 0  # sent, and Telegram's answer names no message: nothing to edit later
+
+
+def edit_telegram_card(message_id: int, title: str, body_html: str, level: str = "info",
+                       transport: str = "photo", photo: bytes | None = None) -> bool:
+    """Correct a card already in the chat: a picture's caption (``transport``
+    "photo"; with ``photo`` the picture is replaced too) or a text card's text
+    ("text"). ``title`` and ``body_html`` are the whole card as it should read
+    now. True when Telegram took the edit. An edit rings nobody's phone, so it
+    asks no category and no quiet hours; the history says it was one."""
+    text = _card_text(title, level, body_html)
+    if transport == "text":
+        result = _telegram_call("editMessageText", {
+            "message_id": message_id, "text": text[:4096], "parse_mode": "HTML", "disable_web_page_preview": True,
+        })
+    elif photo is not None:
+        media = {"type": "photo", "media": "attach://photo", "caption": _fit_caption(text), "parse_mode": "HTML"}
+        result = _telegram_call("editMessageMedia", {"message_id": message_id, "media": media}, photo=photo)
+    else:
+        result = _telegram_call("editMessageCaption", {
+            "message_id": message_id, "caption": _fit_caption(text), "parse_mode": "HTML",
+        })
+    ok = result is not None
+    if not _sending_suppressed():
+        try:
+            _record_history(title, f"edit of message {message_id}", level, "live",
+                            {"macos": False, "telegram": ok, "telegram_transport": "edit",
+                             "telegram_message_id": message_id})
+        except Exception as exc:  # noqa: BLE001 - the history is a courtesy, the edit is done
+            log.debug("An edit is not in the notification history: %s", exc)
+    return ok
+
+
 # ---------------------------------------------------------------------------
 # Unified entry point
 # ---------------------------------------------------------------------------
@@ -796,6 +972,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 def notify(message: str, title: str = "SerieAI", level: str = "info",
            category: str = "system", priority: str = "",
            tg_html: str = "", tg_reply_markup: dict = None,
+           tg_photo: bytes | None = None,
            channels: tuple[str, ...] | None = None) -> dict:
     """Send notification via configured channels, respecting category preferences.
 
@@ -809,6 +986,9 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
                  plain-text message. Allows different formatting per channel.
         tg_reply_markup: Optional Telegram inline keyboard markup dict for
                          quick-action buttons (e.g., "Place Bet" / "Skip").
+        tg_photo: Optional picture (JPEG / PNG bytes): the card goes to Telegram
+                  as that picture with the text as its caption. A picture
+                  Telegram does not take is followed by the text card.
         channels: Only these channels ("macos", "telegram") are asked; the
                   others answer False. For a card offered AGAIN because one
                   channel did not take it: the channel that has it is not
@@ -816,7 +996,10 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
                   in the history. None (every caller but that one): all.
 
     Returns:
-        Dict with channel results, e.g. {"macos": True, "telegram": True}.
+        Dict with channel results, e.g. {"macos": True, "telegram": True}. A
+        card Telegram took also says how it went (``telegram_transport``:
+        "photo" / "text") and, when Telegram named it, its ``telegram_message_id``
+        (what ``edit_telegram_card`` corrects later).
     """
     if category not in VALID_CATEGORIES:
         category = "system"
@@ -840,14 +1023,32 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
 
     # Telegram — prefer rich HTML if provided, else plain text
     if asked("telegram") and _should_send("telegram", category, priority):
-        if tg_html:
-            results["telegram"] = _notify_telegram(
-                tg_html, title, level, priority=priority, html=True,
-                reply_markup=tg_reply_markup)
+        photo_id = None
+        if tg_photo:
+            photo_id = _notify_telegram_photo(
+                tg_photo, tg_html or _html_escape(message), title, level,
+                priority=priority, reply_markup=tg_reply_markup)
+            if photo_id is None and _telegram_configured():
+                log.warning("Telegram did not take the picture of '%s' (%s): sending the text card",
+                            title, _LAST_TELEGRAM_FAILURE or "no reason given")
+        if photo_id is not None:
+            results["telegram"] = True
+            results["telegram_transport"] = "photo"
+            if photo_id:
+                results["telegram_message_id"] = photo_id
         else:
-            results["telegram"] = _notify_telegram(
-                message, title, level, priority=priority,
-                reply_markup=tg_reply_markup)
+            if tg_html:
+                results["telegram"] = _notify_telegram(
+                    tg_html, title, level, priority=priority, html=True,
+                    reply_markup=tg_reply_markup)
+            else:
+                results["telegram"] = _notify_telegram(
+                    message, title, level, priority=priority,
+                    reply_markup=tg_reply_markup)
+            if results["telegram"]:
+                results["telegram_transport"] = "text"
+                if getattr(_tg_last, "message_id", None):
+                    results["telegram_message_id"] = _tg_last.message_id
     else:
         results["telegram"] = False
 
@@ -1862,8 +2063,19 @@ def notify_settlement(settled: int, won: int, lost: int, push: int = 0,
 def notify_goal(match_key: str, scorer: str, team: str,
                 home_score: int, away_score: int, minute: int,
                 is_home: bool, has_bet: bool = False, bet_selection: str = "",
-                bet_context: dict = None) -> dict:
-    """Rich goal notification: score, bet impact, time context, league badge."""
+                bet_context: dict | None = None, clock: str = "", how: str = "",
+                assist: str = "", own_goal: bool = False,
+                photo: bytes | None = None) -> dict:
+    """The goal card: who, when, how, the score, and what it does to a bet.
+
+    ``clock`` is the minute as the feed writes it ("45'+2'", "90'+3'"): with it
+    the card shows that and nothing rounded. ``how`` is the goal in plain words
+    ("Header from the centre of the box"), ``assist`` who made it and how
+    ("Álex Jiménez (cross)"). An own goal names the man who put it in and his
+    club (``team``); the score already counts it for the other side. ``photo``
+    is the rendered picture: the text below is then its caption, and the whole
+    card when Telegram does not take the picture.
+    """
 
     has_active_bet = (bet_context and bet_context.get("has_bets")) or has_bet
     remaining_min = max(0, 90 - minute)
@@ -1872,7 +2084,10 @@ def notify_goal(match_key: str, scorer: str, team: str,
     badge = _league_badge(match_key=match_key)
 
     # Time context
-    if added_time:
+    if clock:
+        in_stoppage = "+" in clock
+        time_str = clock if in_stoppage or remaining_min > 10 else f"{clock} ({remaining_min} min left)"
+    elif added_time:
         time_str = f"{minute}' (added time)"
     elif remaining_min <= 10:
         time_str = f"{minute}' ({remaining_min} min left)"
@@ -1880,16 +2095,23 @@ def notify_goal(match_key: str, scorer: str, team: str,
         time_str = f"{minute}'"
 
     # macOS: compact, bet-aware
+    who = f"{scorer} (OG)" if own_goal else scorer
     if has_active_bet:
-        mac_msg = f"{scorer} {time_str} \u2014 {match_key} {home_score}-{away_score}"
+        mac_msg = f"{who} {time_str} \u2014 {match_key} {home_score}-{away_score}"
     else:
-        mac_msg = f"\u26bd {scorer} ({team}) {time_str} \u2014 {match_key} {home_score}-{away_score}"
+        mac_msg = f"\u26bd {who} ({team}) {time_str} \u2014 {match_key} {home_score}-{away_score}"
 
     # Telegram: rich, structured
     tg = TgMsg()
 
-    # Header: badge + goal + score
-    tg.raw(f"{badge} \u26bd <b>{_html_escape(scorer)}</b> ({_html_escape(team)}) {time_str}")
+    # Who and when (the title above already carries the league's badge and the score)
+    if own_goal:
+        tg.raw(f"Own goal: <b>{_html_escape(scorer)}</b> ({_html_escape(team)}) {time_str}")
+    else:
+        tg.raw(f"<b>{_html_escape(scorer)}</b> ({_html_escape(team)}) {time_str}")
+    detail = " \u00b7 ".join(part for part in (how, f"Assist: {assist}" if assist else "") if part)
+    if detail:
+        tg.raw(_html_escape(detail))
     tg.raw(f"<b>{_html_escape(match_key)}</b>  <code>{home_score} - {away_score}</code>")
 
     # Bet impact — the main event for bettors
@@ -1963,13 +2185,278 @@ def notify_goal(match_key: str, scorer: str, team: str,
         category="live",
         priority=priority,
         tg_html=tg.build(),
+        tg_photo=photo,
     )
+
+
+def _live_priority(has_bet: bool) -> str:
+    """A live card wakes somebody only with a bet on the match."""
+    return PRIORITY_URGENT if has_bet else PRIORITY_NORMAL
+
+
+def _score_line(match_key: str, home_score: int, away_score: int) -> str:
+    return f"<b>{_html_escape(match_key)}</b>  <code>{home_score} - {away_score}</code>"
+
+
+def _scorer_lines(tg: "TgMsg", match_key: str, scorers: dict | None) -> None:
+    """One line per side that scored: the club, then each goal with its minute."""
+    home, _, away = match_key.partition(" vs ")
+    for side, club in (("home", home), ("away", away)):
+        goals = [str(g) for g in (scorers or {}).get(side) or [] if g]
+        if goals:
+            tg.raw(f"\u26bd {_html_escape(club.strip() or side)}: {_html_escape(' \u00b7 '.join(goals))}")
+
+
+def _stat_lines(tg: "TgMsg", stats: list | None) -> None:
+    """The stats the feed gave, home figure first; what it did not give is not
+    in the list, so it is not on the card."""
+    rows = [f"{_html_escape(str(label))} {_html_escape(str(h))}-{_html_escape(str(a))}"
+            for label, h, a in (stats or [])]
+    for start in range(0, len(rows), 3):
+        tg.raw(" \u00b7 ".join(rows[start:start + 3]))
+
+
+def notify_half_time(match_key: str, home_score: int, away_score: int,
+                     scorers: dict | None = None, stats: list | None = None,
+                     has_bet: bool = False, photo: bytes | None = None) -> dict:
+    """The half-time card: the score, who scored, and the half in numbers.
+
+    ``scorers`` is {"home": ["Kean 12', 45'+2' (pen)", ...], "away": [...]}, ``stats`` a list
+    of (label, home, away) holding only what the feed gave."""
+    badge = _league_badge(match_key=match_key)
+    tg = TgMsg()
+    tg.raw(_score_line(match_key, home_score, away_score))
+    _scorer_lines(tg, match_key, scorers)
+    _stat_lines(tg, stats)
+    return notify(
+        message=f"Half time: {match_key} {home_score}-{away_score}",
+        title=f"{badge} \u23f8 HT {home_score}-{away_score}",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+        tg_photo=photo,
+    )
+
+
+def notify_added_time(match_key: str, minutes: int, half: int,
+                      home_score: int, away_score: int, has_bet: bool = False) -> dict:
+    """The fourth official's board: how long is added to the half."""
+    badge = _league_badge(match_key=match_key)
+    which = {1: "first half", 2: "second half"}.get(half, "extra time")
+    unit = "minute" if minutes == 1 else "minutes"
+    tg = TgMsg()
+    tg.raw(f"{minutes} {unit} added to the {which}")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    return notify(
+        message=f"+{minutes}' added to the {which}: {match_key} {home_score}-{away_score}",
+        title=f"{badge} \u23f1 +{minutes}' added time",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+
+
+def notify_red_card(match_key: str, player: str, team: str, clock: str,
+                    home_score: int, away_score: int, second_yellow: bool = False,
+                    has_bet: bool = False, bet_count: int = 0) -> dict:
+    """A sending-off, straight or for two cautions, with the minute and the score."""
+    badge = _league_badge(match_key=match_key)
+    kind = "second yellow" if second_yellow else "straight red"
+    tg = TgMsg()
+    tg.raw(f"<b>{_html_escape(player or 'A player')}</b> ({_html_escape(team)}) {_html_escape(clock)} \u2014 {kind}")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    if has_bet and bet_count:
+        tg.raw(f"You have {bet_count} bet{'s' if bet_count != 1 else ''} on this match.")
+    return notify(
+        message=f"Red card ({kind}): {player} ({team}) {clock} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} \U0001f7e5 Red card",
+        level="warning",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+
+
+def notify_penalty(match_key: str, team: str, clock: str,
+                   home_score: int, away_score: int, player: str = "",
+                   conceded_by: str = "", reason: str = "", var: bool = False,
+                   has_bet: bool = False) -> dict:
+    """A penalty is given: to whom, who won it or gave it away, and whether the
+    video referee gave it."""
+    badge = _league_badge(match_key=match_key)
+    tg = TgMsg()
+    head = f"Penalty to <b>{_html_escape(team)}</b> {_html_escape(clock)}"
+    if var:
+        head += " \u2014 given after a VAR review"
+    tg.raw(head)
+    if player:
+        tg.raw(f"{_html_escape(player)} was fouled in the area")
+    elif conceded_by:
+        what = "Handball by" if reason == "handball" else "Foul by"
+        tg.raw(f"{what} {_html_escape(conceded_by)}")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    return notify(
+        message=f"Penalty to {team} {clock}{' (VAR)' if var else ''} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} Penalty{' (VAR)' if var else ''}",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+
+
+_PENALTY_OUTCOME_WORDS = {
+    "saved": ("Penalty saved", "saved"),
+    "missed": ("Penalty missed", "missed"),
+    "woodwork": ("Penalty off the woodwork", "against the woodwork"),
+}
+
+
+def notify_penalty_missed(match_key: str, player: str, team: str, clock: str,
+                          outcome: str, home_score: int, away_score: int,
+                          keeper: str = "", has_bet: bool = False) -> dict:
+    """A penalty that did not go in: saved, wide or against the woodwork."""
+    badge = _league_badge(match_key=match_key)
+    title, word = _PENALTY_OUTCOME_WORDS.get(outcome, _PENALTY_OUTCOME_WORDS["missed"])
+    tg = TgMsg()
+    line = f"<b>{_html_escape(player or 'The taker')}</b> ({_html_escape(team)}) {_html_escape(clock)} \u2014 {word}"
+    if outcome == "saved" and keeper:
+        line += f" by {_html_escape(keeper)}"
+    tg.raw(line)
+    tg.raw(_score_line(match_key, home_score, away_score))
+    return notify(
+        message=f"{title}: {player} ({team}) {clock} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} {title}",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+
+
+def notify_penalty_cancelled(match_key: str, team: str, clock: str,
+                             home_score: int, away_score: int, has_bet: bool = False) -> dict:
+    """The video referee takes back a penalty already announced."""
+    badge = _league_badge(match_key=match_key)
+    tg = TgMsg()
+    tg.raw(f"The penalty given to <b>{_html_escape(team)}</b> is taken back after a VAR review {_html_escape(clock)}")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    return notify(
+        message=f"No penalty for {team} after VAR {clock} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} No penalty (VAR)",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+
+
+def goal_cancelled_caption(scorer: str, team: str, clock: str, announced: tuple[int, int],
+                           match_key: str, home_score: int, away_score: int) -> str:
+    """What the earlier goal card reads once the goal is ruled out: its wording
+    struck through, then the score as it stands. Plain text inside the strike:
+    Telegram does not nest ``<code>`` in it."""
+    struck = f"{scorer} ({team}) {clock}".strip()
+    return "\n".join([
+        f"<s>{_html_escape(struck)}</s>",
+        f"<s>{_html_escape(match_key)} {announced[0]} - {announced[1]}</s>",
+        f"Ruled out after a VAR review. Score: <b>{home_score} - {away_score}</b>",
+    ])
+
+
+def notify_goal_cancelled(match_key: str, scorer: str, team: str, clock: str,
+                          home_score: int, away_score: int,
+                          announced: tuple[int, int] | None = None,
+                          message_id: int | None = None, transport: str = "photo",
+                          has_bet: bool = False) -> dict:
+    """A goal already announced is ruled out by the video referee.
+
+    Two things, once: the earlier card is corrected in place (``message_id``,
+    as the goal's send returned it; the picture stays, the wording is struck),
+    and one short line says so with the score as it stands. Without a message
+    id the line alone is sent. The result says whether the edit was taken
+    (``edited``)."""
+    badge = _league_badge(match_key=match_key)
+    edited = False
+    if message_id and not _sending_suppressed():
+        edited = edit_telegram_card(
+            message_id,
+            title=f"{badge} \u26bd Goal cancelled (VAR)",
+            body_html=goal_cancelled_caption(scorer, team, clock, announced or (home_score, away_score),
+                                             match_key, home_score, away_score),
+            level="warning",
+            transport=transport,
+        )
+    tg = TgMsg()
+    tg.raw(f"<b>{_html_escape(scorer or 'The goal')}</b> ({_html_escape(team)}) {_html_escape(clock)} "
+           f"is ruled out after a VAR review")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    result = notify(
+        message=f"Goal cancelled by VAR: {scorer} ({team}) {clock} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} \u274c Goal cancelled {home_score}-{away_score}",
+        level="warning",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+    result["edited"] = edited
+    return result
+
+
+def notify_goal_stands(match_key: str, scorer: str, team: str, clock: str,
+                       home_score: int, away_score: int,
+                       announced: tuple[int, int] | None = None,
+                       message_id: int | None = None, transport: str = "photo",
+                       has_bet: bool = False) -> dict:
+    """A goal the cards called ruled out stands after all.
+
+    Only a goal struck on a READING of the feed can come back (it was gone
+    from the list with the scoreboard a goal short, and no line said why): the
+    feed lists it again and counts it. The struck card is put right in place
+    and one line says so, once. The result says whether the edit was taken
+    (``edited``)."""
+    badge = _league_badge(match_key=match_key)
+    was = announced or (home_score, away_score)
+    edited = False
+    if message_id and not _sending_suppressed():
+        edited = edit_telegram_card(
+            message_id,
+            title=f"{badge} \u26bd {was[0]}-{was[1]}",
+            body_html="\n".join([
+                f"<b>{_html_escape(scorer or 'The goal')}</b> ({_html_escape(team)}) {_html_escape(clock)}",
+                _score_line(match_key, was[0], was[1]),
+                "The goal stands: the feed had taken it off its list for a while.",
+            ]),
+            level="info",
+            transport=transport,
+        )
+    tg = TgMsg()
+    tg.raw(f"<b>{_html_escape(scorer or 'The goal')}</b> ({_html_escape(team)}) {_html_escape(clock)} "
+           f"counts after all: the feed had dropped it and lists it again")
+    tg.raw(_score_line(match_key, home_score, away_score))
+    result = notify(
+        message=f"Goal stands: {scorer} ({team}) {clock} \u2014 {match_key} {home_score}-{away_score}",
+        title=f"{badge} \u26bd Goal stands {home_score}-{away_score}",
+        level="info",
+        category="live",
+        priority=_live_priority(has_bet),
+        tg_html=tg.build(),
+    )
+    result["edited"] = edited
+    return result
 
 
 def notify_full_time(match_key: str, home_score: int, away_score: int,
                      had_bet: bool = False, bet_won: bool | None = None,
-                     bet_profit: float = 0, bet_context: dict = None) -> dict:
-    """Send a rich full-time notification with per-bet P&L."""
+                     bet_profit: float = 0, bet_context: dict = None,
+                     scorers: dict | None = None, stats: list | None = None,
+                     photo: bytes | None = None) -> dict:
+    """Send a rich full-time notification with per-bet P&L.
+
+    ``photo`` is the rendered full-time picture (the text is then its caption),
+    ``scorers`` / ``stats`` as in ``notify_half_time``."""
 
     has_bets = (bet_context and bet_context.get("has_bets")) or had_bet
 
@@ -2001,6 +2488,7 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
 
         tg.line(opener)
         tg.raw(f"\n<b>{_html_escape(match_key)}</b>  <code>{home_score} - {away_score}</code>")
+        _scorer_lines(tg, match_key, scorers)
         tg.blank()
 
         for b in bet_context["bets"]:
@@ -2025,6 +2513,7 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
             category="live",
             priority=PRIORITY_URGENT if has_bets else PRIORITY_NORMAL,
             tg_html=tg.build(),
+            tg_photo=photo,
         )
 
     # Legacy / no-bet fallback
@@ -2046,11 +2535,16 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
         level = "info"
 
     badge = _league_badge(match_key=match_key)
+    tg = TgMsg()
+    tg.raw(_html_escape(msg))
+    _scorer_lines(tg, match_key, scorers)
+    _stat_lines(tg, stats)
     # Explicit priority: the ("live", "info") default is URGENT, which would let
     # a no-bet scoreline through quiet hours on this fallback path.
     return notify(msg, title=f"{badge} \U0001f3c1 FT {home_score}-{away_score}", level=level,
                   category="live",
-                  priority=PRIORITY_URGENT if had_bet else PRIORITY_NORMAL)
+                  priority=PRIORITY_URGENT if had_bet else PRIORITY_NORMAL,
+                  tg_html=tg.build(), tg_photo=photo)
 
 
 _RETRAIN_MODEL_NAMES = (
@@ -2844,6 +3338,8 @@ def _test() -> int:
         print()
         print("Results:")
         for channel, ok in results.items():
+            if not isinstance(ok, bool):
+                continue  # how the card went (its transport, its message id), not a channel
             icon = "OK" if ok else "SKIP"
             print(f"  [{icon}] {channel}")
         return 0

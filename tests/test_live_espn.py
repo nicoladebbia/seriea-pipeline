@@ -176,7 +176,8 @@ def test_penalty_scored_is_a_goal_and_missed_is_not():
 
 def test_red_card():
     ev = parse_key_events([_ke("red-card", "2", ["João Gomes"])], home_id="1")[0]
-    assert ev == {"type": "card", "minute": 60, "added_time": 0, "is_home": False, "player": "João Gomes", "card_type": "red"}
+    assert ev == {"type": "card", "minute": 60, "added_time": 0, "is_home": False, "player": "João Gomes", "card_type": "red",
+                  "clock": "60'"}
 
 
 def test_score_never_trails_the_goal_events(monkeypatch, board):
@@ -487,3 +488,262 @@ def test_no_live_path_imports_the_sofascore_client():
         assert not clients, rel
     assert not (root / "scripts" / "data" / "live_sofascore.py").exists()
 
+
+# ---------------------------------------------------------------- what the live cards read
+#
+# Specimens under fixtures/espn/live_cards/ are ESPN's own summaries of played
+# Serie A matches, cut to the keys the live path reads (README there).
+
+
+def _gz(name):
+    import gzip
+
+    return json.loads(gzip.decompress((FIXTURES / name).read_bytes()))
+
+
+def _events(summary):
+    return parse_key_events(summary["keyEvents"], live_espn.match_teams(summary)["home"]["id"])
+
+
+@pytest.fixture
+def fio_cag():
+    return _gz("live_cards/summary_401875107.json.gz")  # Fiorentina 3-1 Cagliari, 2026-12-07
+
+
+@pytest.fixture
+def fio_bol():
+    return _gz("live_cards/summary_736855.json.gz")  # Fiorentina 2-2 Bologna, 2025-10-26
+
+
+@pytest.fixture
+def pisa_milan():
+    return _gz("live_cards/summary_737028.json.gz")  # Pisa 1-2 AC Milan, 2026-02-13
+
+
+def test_an_event_keeps_the_feeds_id_its_clock_its_sentence_and_when_it_happened(fio_cag):
+    """The card says how a goal was scored from the sentence, shows the minute
+    as the feed writes it, and is sent once per ESPN id."""
+    goal = next(e for e in _events(fio_cag) if e.get("id") == "56210326")
+    assert {k: v for k, v in goal.items() if k != "text"} == {
+        "type": "goal",
+        "minute": 90,
+        "added_time": 2,
+        "is_home": True,
+        "player": "Christ Inao Oulaï",
+        "assist": "Beto",
+        "goal_type": "regular",
+        "id": "56210326",
+        "clock": "90'+2'",
+        "play_type": "Goal",
+        "at": "2026-12-07T21:41:20Z",
+        "player_id": "386989",
+    }
+    assert goal["text"].startswith("Goal! Fiorentina 3, Cagliari 1. Christ Inao Oulaï (Fiorentina) right footed shot")
+    header = next(e for e in _events(fio_cag) if e.get("id") == "56206839")
+    assert header["play_type"] == "Goal - Header" and "Assisted by Álex Jiménez with a cross" in header["text"]
+
+
+def test_an_event_with_no_id_or_sentence_carries_neither():
+    """An older feed, a stand-in: no key is made up for what was not given."""
+    event = live_espn._parse_key_event(_ke("goal", "1", ("A",)), "1")
+    assert not {"id", "text", "at", "player_id", "play_type"} & set(event)
+    assert event["clock"] == "60'"
+
+
+def test_a_straight_red_and_a_second_yellow_are_told_apart(fio_cag, fio_bol, pisa_milan):
+    """ESPN gives both the slug ``red-card``: the sentence says which."""
+    reds = {
+        e["player"]: (e["card_type"], e["clock"])
+        for summary in (fio_cag, fio_bol, pisa_milan)
+        for e in _events(summary)
+        if e["type"] == "card" and e["card_type"] != "yellow"
+    }
+    assert reds == {
+        "Paul Mendy": ("red", "87'"),
+        "Emil Holm": ("yellowRed", "83'"),
+        "Adrien Rabiot": ("yellowRed", "90'+1'"),
+    }
+
+
+def test_the_two_clubs_as_the_feed_names_them(fio_cag):
+    teams = live_espn.match_teams(fio_cag)
+    assert teams["home"] == {
+        "id": "109",
+        "name": "Fiorentina",
+        "short": "Fiorentina",
+        "location": "Fiorentina",
+        "abbreviation": "FIO",
+        "color": "4c1d84",
+        "alternate": "ffffff",
+        "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/109.png",
+    }
+    assert (teams["away"]["id"], teams["away"]["name"]) == ("2925", "Cagliari")
+    assert (
+        live_espn.match_teams({}) == {"home": {}, "away": {}} or live_espn.match_teams({})["home"].get("id", "") == ""
+    )
+
+
+def test_added_time_is_read_from_the_fourth_officials_line(fio_cag, fio_bol):
+    def boards(summary):
+        return [
+            (n["key"], n["half"], n["minutes"], n["clock"])
+            for n in live_espn.parse_notices(summary)
+            if n["kind"] == "added_time"
+        ]
+
+    assert boards(fio_cag) == [("added_time:1", 1, 2, "45'+1'"), ("added_time:2", 2, 4, "90'+1'")]
+    assert boards(fio_bol) == [("added_time:1", 1, 2, "45'+2'"), ("added_time:2", 2, 6, "90'+2'")]
+    # recorded live on 2026-12-14: a half can be given none
+    live = _gz("live_cards/live_401874783_half_time.json.gz")
+    assert boards(live) == [("added_time:1", 1, 0, "45'")]
+
+
+def test_a_penalty_is_read_with_who_won_it_who_gave_it_away_and_whether_the_var_gave_it(fio_bol, pisa_milan):
+    def awards(summary):
+        return [n for n in live_espn.parse_notices(summary) if n["kind"] == "penalty_awarded"]
+
+    won, conceded = awards(pisa_milan), awards(fio_bol)
+    assert won == [
+        {
+            "kind": "penalty_awarded",
+            "key": "penalty:away:54",
+            "side": "away",
+            "minute": 54,
+            "clock": "54'",
+            "player": "Strahinja Pavlovic",
+            "conceded_by": "Felipe Loyola",
+            "reason": "foul",
+            "var": False,
+            "cancelled": False,
+        }
+    ]
+    assert [(n["key"], n["clock"], n["conceded_by"], n["reason"], n["var"]) for n in conceded] == [
+        ("penalty:home:72", "72'", "Lewis Ferguson", "handball", False),
+        ("penalty:home:90", "90'+1'", "Federico Bernardeschi", "handball", True),
+    ]
+
+
+def test_a_penalty_not_scored_says_how_and_by_whom(pisa_milan):
+    def misses(summary):
+        return [
+            (n["key"], n["outcome"], n["player"], n["side"], n["keeper"], n["clock"])
+            for n in live_espn.parse_notices(summary)
+            if n["kind"] == "penalty_missed"
+        ]
+
+    assert misses(pisa_milan) == [("penalty_missed:46975318", "woodwork", "Niclas Füllkrug", "away", "", "56'")]
+    sas_laz = _gz("archive_summary_2026-2027_401874980.json.gz")
+    assert misses(sas_laz) == [
+        ("penalty_missed:54385969", "saved", "Mattia Zaccagni", "away", "Stefano Turati", "50'"),
+        ("penalty_missed:54386391", "saved", "Davide Frattesi", "away", "Stefano Turati", "61'"),
+    ]
+    # a penalty not scored is not a goal: the score does not move
+    assert not [e for e in _events(pisa_milan) if e["type"] == "goal" and e.get("clock") == "56'"]
+
+
+def test_what_the_video_referee_takes_back_is_read_from_its_own_lines(fio_bol):
+    """A goal ruled out names the play the feed deleted (the goal's own id,
+    1,275 of 1,275 archived goals share the commentary's id space) and the
+    man; a penalty taken back names the side it had been given to."""
+    notices = {n["kind"]: n for n in live_espn.parse_notices(fio_bol) if "cancelled" in n["kind"]}
+    assert notices["goal_cancelled"] == {
+        "kind": "goal_cancelled",
+        "key": "goal_cancelled:46247856",
+        "goal_id": "46247856",
+        "player": "Thijs Dallinga",
+        "side": "away",
+        "clock": "66'",
+        "text": "GOAL OVERTURNED BY VAR: Thijs Dallinga (Bologna) scores but the goal is ruled out after a VAR review.",
+    }
+    assert notices["penalty_cancelled"] == {
+        "kind": "penalty_cancelled",
+        "key": "penalty_cancelled:home:47",
+        "side": "home",
+        "minute": 47,
+        "clock": "47'",
+    }
+    # a goal the video referee CONFIRMS is no notice at all
+    confirmed = _gz("archive_summary_2026-2027_401874980.json.gz")
+    assert "Goal confirmed following VAR Review" in next(
+        e["text"] for e in _events(confirmed) if e.get("clock") == "2'"
+    )
+    assert not [n for n in live_espn.parse_notices(confirmed) if n["kind"] == "goal_cancelled"]
+
+
+def test_a_club_named_inside_another_clubs_name_is_not_taken_for_it():
+    """ "Inter Milan" holds "Milan": in a derby the line "Penalty Inter Milan."
+    fitted both clubs by containment. The feed's own names are asked first."""
+    teams = {
+        "home": {"name": "AC Milan", "short": "Milan", "location": "AC Milan", "abbreviation": "MIL"},
+        "away": {"name": "Internazionale", "short": "Inter", "location": "Inter Milan", "abbreviation": "INT"},
+    }
+    assert live_espn._side_of("Inter Milan", teams) == "away"
+    assert live_espn._side_of("AC Milan", teams) == "home"
+    assert live_espn._side_of("Juventus", teams) is None
+
+
+def test_no_commentary_means_no_notices():
+    assert live_espn.parse_notices({}) == []
+    assert live_espn.parse_notices({"commentary": [{"text": "", "time": {}}]}) == []
+
+
+def test_shirt_numbers_come_from_the_team_sheet(fio_cag):
+    shirts = live_espn.shirt_numbers(fio_cag["rosters"])
+    assert shirts["312757"] == "32"  # Mateo Pellegrino
+    assert live_espn.shirt_numbers([]) == {} and live_espn.shirt_numbers([{"roster": [{"athlete": {}}]}]) == {}
+
+
+def test_the_fetch_hands_the_cards_what_they_read(monkeypatch, fio_cag):
+    comp = fio_cag["header"]["competitions"][0]
+    board = {"events": [{"id": fio_cag["header"]["id"], "competitions": [comp]}]}
+    monkeypatch.setattr(live_espn, "_get_json", lambda url: fio_cag if "summary" in url else board)
+    monkeypatch.setattr(live_espn, "_scoreboards", {})
+    data = live_espn.fetch_live_data_for_match("Fiorentina", "Cagliari")
+    assert data["header_score"] == [3, 1] and data["score"] == [3, 1] and data["state"] == "post"
+    assert [n["key"] for n in data["notices"]] == ["added_time:1", "added_time:2"]
+    assert data["teams"]["home"]["id"] == "109"
+    shirts = {e["player"]: e.get("shirt") for e in data["events"] if e["type"] == "goal"}
+    assert shirts == {"Christ Inao Oulaï": "42", "Mateo Pellegrino": "32", "Michel Adopo": "8"}
+
+
+def test_a_line_the_cards_cannot_read_does_not_cost_the_score(monkeypatch, fio_cag, caplog):
+    """The commentary is read for the cards alone, on the tick that reads the
+    score of every match on the pitch. A line that breaks its reader is said
+    in the log; the events and the score go on."""
+    import logging
+
+    comp = fio_cag["header"]["competitions"][0]
+    board = {"events": [{"id": fio_cag["header"]["id"], "competitions": [comp]}]}
+    monkeypatch.setattr(live_espn, "_get_json", lambda url: fio_cag if "summary" in url else board)
+    monkeypatch.setattr(live_espn, "_scoreboards", {})
+
+    def broken(summary):
+        raise KeyError("a shape nobody has seen")
+
+    monkeypatch.setattr(live_espn, "parse_notices", broken)
+    with caplog.at_level(logging.ERROR):
+        data = live_espn.fetch_live_data_for_match("Fiorentina", "Cagliari")
+    assert data["score"] == [3, 1] and len([e for e in data["events"] if e["type"] == "goal"]) == 4
+    assert data["notices"] == [] and data["teams"]["home"]["id"] == "109"  # read before the line that broke
+    assert "could not be read for the cards" in caplog.text
+
+
+def test_a_copy_of_the_feed_says_how_far_it_has_got(monkeypatch, fio_cag):
+    """ESPN's edge can hand out a copy a few seconds older than the one just
+    read, with the same minute on top. The commentary is written line after
+    line: of two copies of one minute, the one whose last line carries the
+    lower number is the older (the live cards read nothing off it)."""
+    lines = fio_cag["commentary"]
+    whole = live_espn.feed_position(fio_cag)
+    assert whole == max(line["sequence"] for line in lines) > 50
+    earlier = live_espn.feed_position({"commentary": lines[:40]})
+    assert earlier == max(line["sequence"] for line in lines[:40]) < whole
+    # lines that carry no number are counted; no commentary says nothing
+    assert live_espn.feed_position({"commentary": [{"text": "a"}, {"text": "b"}]}) == 2
+    assert live_espn.feed_position({}) is None and live_espn.feed_position({"commentary": []}) is None
+
+    comp = fio_cag["header"]["competitions"][0]
+    board = {"events": [{"id": fio_cag["header"]["id"], "competitions": [comp]}]}
+    monkeypatch.setattr(live_espn, "_get_json", lambda url: fio_cag if "summary" in url else board)
+    monkeypatch.setattr(live_espn, "_scoreboards", {})
+    assert live_espn.fetch_live_data_for_match("Fiorentina", "Cagliari")["position"] == whole

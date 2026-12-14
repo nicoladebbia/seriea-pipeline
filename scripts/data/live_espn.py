@@ -540,6 +540,24 @@ def _is_second_yellow(ke: dict[str, Any]) -> bool:
     return str(ke.get("text") or "").lstrip().lower().startswith("second yellow")
 
 
+def _feed_fields(ke: dict[str, Any]) -> dict[str, Any]:
+    """What the feed itself says of an event, for the live cards: its id (the
+    key a card is sent once under), its clock as written ("90'+3'"), its
+    sentence (how the goal was scored), its type's name and when it happened.
+    Only what is there: an event of a feed that names none of them is as before."""
+    kind = ke.get("type") or {}
+    athlete = ((ke.get("participants") or [{}])[0].get("athlete") or {}) if ke.get("participants") else {}
+    fields = {
+        "id": str(ke.get("id") or ""),
+        "clock": str((ke.get("clock") or {}).get("displayValue") or ""),
+        "text": str(ke.get("text") or ""),
+        "play_type": str(kind.get("text") or ""),
+        "at": str(ke.get("wallclock") or ""),
+        "player_id": str(athlete.get("id") or ""),
+    }
+    return {key: value for key, value in fields.items() if value}
+
+
 def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
     slug = ((ke.get("type") or {}).get("type") or "").lower()
     minute, added = _minute(ke.get("clock"))
@@ -558,6 +576,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
         if base["goal_type"] == "ownGoal" and base["is_home"] is not None:
             # ESPN credits the beneficiary; we store the scorer's side (see docstring)
             base["is_home"] = not base["is_home"]
+        base.update(_feed_fields(ke))
         return base
     if "card" in slug:
         base["type"] = "card"
@@ -568,6 +587,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
             base["card_type"] = "red"
         else:
             base["card_type"] = "yellow"
+        base.update(_feed_fields(ke))
         return base
     if slug == "substitution":
         base["type"] = "substitution"
@@ -588,6 +608,192 @@ def parse_key_events(key_events: list[dict[str, Any]], home_id: str) -> list[dic
     parsed = [e for ke in key_events if (e := _parse_key_event(ke, home_id))]
     parsed.reverse()
     return parsed
+
+
+# ---------------------------------------------------------------------------
+# What a live card says and ``live_events`` does not hold
+# ---------------------------------------------------------------------------
+# Wording measured on 529 archived summaries (2025-26, 2026-27):
+#   "Fourth official has announced 4 minutes of added time."      two a match, no play behind them
+#   "Penalty AC Milan. Santiago Giménez draws a foul in the penalty area."
+#   "Penalty conceded by X (Parma) after a foul in the penalty area." / "... with a handball in ..."
+#   "VAR Decision: Penalty Bologna." / "VAR Decision: No Penalty Bologna."
+#   "GOAL OVERTURNED BY VAR: Matías Soulé (Roma) scores but the goal is ruled out after a VAR review."
+#   key events penalty---saved / penalty---missed / penalty---hit-woodwork
+_ADDED_TIME_RE = re.compile(r"Fourth official has announced (\d+) minutes? of added time", re.I)
+_PENALTY_DRAWN_RE = re.compile(r"^Penalty (.+?)\. (.+?) draws a foul in the penalty area", re.I)
+_PENALTY_CONCEDED_RE = re.compile(
+    r"^Penalty conceded by (.+?) \((.+?)\) (after a foul|with a hand ?ball) in the penalty area", re.I
+)
+_VAR_PENALTY_RE = re.compile(r"^VAR Decision: (No )?Penalty\s+(.+?)\.?\s*$", re.I)
+_GOAL_OVERTURNED_RE = re.compile(r"^GOAL OVERTURNED BY VAR:?\s*(.+?) \((.+?)\) scores", re.I)
+_SAVED_BY_RE = re.compile(r"saved .*? by (.+?) \(", re.I)
+_PENALTY_OUTCOMES = {"penalty---saved": "saved", "penalty---missed": "missed", "penalty---hit-woodwork": "woodwork"}
+# lines of one award: the foul, then the VAR decision, at most this far apart
+PENALTY_LINES_WITHIN_MIN = 4
+
+
+def match_teams(summary: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """{"home": {...}, "away": {...}}: each club's id, names, kit colour and
+    crest address, as the summary's own header gives them."""
+    comp = ((summary.get("header") or {}).get("competitions") or [{}])[0]
+    out: dict[str, dict[str, str]] = {}
+    for side, entry in zip(("home", "away"), _sides(comp.get("competitors") or []), strict=True):
+        team = entry.get("team") or {}
+        logos = team.get("logos") or []
+        out[side] = {
+            "id": str(team.get("id") or ""),
+            "name": str(team.get("displayName") or team.get("name") or ""),
+            "short": str(team.get("shortDisplayName") or team.get("name") or ""),
+            "location": str(team.get("location") or ""),
+            "abbreviation": str(team.get("abbreviation") or ""),
+            "color": str(team.get("color") or ""),
+            "alternate": str(team.get("alternateColor") or ""),
+            "logo": str((logos[0] or {}).get("href") or "") if logos else "",
+        }
+    return out
+
+
+def _side_of(name: str, teams: dict[str, dict[str, str]]) -> str | None:
+    """"home" / "away" for a club as the commentary writes it ("Inter Milan",
+    "Roma"), against every name the header gives the two clubs; None when it
+    fits neither or both. The project's own name table answers first: in a
+    Milan derby "Inter Milan" holds the other club's name whole."""
+    want = _fold(name)
+    if not want:
+        return None
+    canonical = _fold(normalize_team(name))
+    listed = {
+        side: {_fold(teams.get(side, {}).get(key, "")) for key in ("name", "short", "location", "abbreviation")} - {""}
+        for side in ("home", "away")
+    }
+    for fits in (
+        lambda names: want in names or canonical in {_fold(normalize_team(n)) for n in names},
+        lambda names: any(len(n) >= 4 and (n in want or want in n) for n in names),
+    ):
+        hits = [side for side in ("home", "away") if fits(listed[side])]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            return None
+    return None
+
+
+def _other(side: str) -> str:
+    return "away" if side == "home" else "home"
+
+
+def parse_notices(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """The moments of a match a card announces that are not a goal, a card or
+    a substitution, oldest first. Each has a ``kind`` and a ``key`` it is
+    announced once under:
+
+    * ``added_time``: the fourth official's board (``half`` 1 / 2, ``minutes``).
+    * ``penalty_awarded``: ``side`` is the club that takes it; ``player`` who
+      was fouled, ``conceded_by`` and ``reason`` (foul / handball) when the
+      feed says; ``var`` when the video referee gave it; ``cancelled`` when he
+      took it back while its lines were still in the feed.
+    * ``penalty_cancelled``: the video referee's "no penalty" over a penalty
+      the referee had given (``side`` that would have taken it, ``minute``).
+    * ``penalty_missed``: saved, missed or against the woodwork (``outcome``).
+    * ``goal_cancelled``: a goal ruled out by the video referee (``player``,
+      ``side``; ``goal_id`` is the play the feed deleted).
+    """
+    teams = match_teams(summary)
+    notices: list[dict[str, Any]] = []
+    awards: list[dict[str, Any]] = []
+
+    def award(side: str, minute: int, clock: str) -> dict[str, Any]:
+        for known in reversed(awards):
+            if known["side"] == side and abs(minute - known["minute"]) <= PENALTY_LINES_WITHIN_MIN:
+                return known
+        new: dict[str, Any] = {
+            "kind": "penalty_awarded", "key": f"penalty:{side}:{minute}", "side": side, "minute": minute,
+            "clock": clock, "player": "", "conceded_by": "", "reason": "", "var": False, "cancelled": False,
+        }
+        awards.append(new)
+        notices.append(new)
+        return new
+
+    lines = sorted(summary.get("commentary") or [], key=lambda entry: entry.get("sequence") or 0)
+    for entry in lines:
+        text = str(entry.get("text") or "").strip()
+        clock = str((entry.get("time") or {}).get("displayValue") or "")
+        minute, _ = _minute({"displayValue": clock})
+        play = entry.get("play") or {}
+        if m := _ADDED_TIME_RE.search(text):
+            half = 1 if minute <= 45 else 2 if minute <= 90 else 3 if minute <= 105 else 4
+            notices.append({"kind": "added_time", "key": f"added_time:{half}", "half": half,
+                            "minutes": int(m.group(1)), "clock": clock})
+        elif m := _PENALTY_DRAWN_RE.match(text):
+            side = _side_of(m.group(1), teams)
+            if side:
+                award(side, minute, clock)["player"] = m.group(2).strip()
+        elif m := _PENALTY_CONCEDED_RE.match(text):
+            conceding = _side_of(m.group(2), teams)
+            if conceding:
+                found = award(_other(conceding), minute, clock)
+                found["conceded_by"] = m.group(1).strip()
+                found["reason"] = "handball" if "hand" in m.group(3).lower() else "foul"
+        elif m := _VAR_PENALTY_RE.match(text):
+            side = _side_of(m.group(2), teams)
+            if not side:
+                continue
+            if m.group(1):
+                # "No Penalty": the award's own lines are gone from the feed by then
+                # (0 of 38 archived ones still had one), so it is a notice of its
+                # own, and whoever announced the penalty knows whether to correct it.
+                for known in reversed(awards):
+                    if known["side"] == side and 0 <= minute - known["minute"] <= 2 * PENALTY_LINES_WITHIN_MIN:
+                        known["cancelled"] = True
+                        break
+                if "confirmed" not in str((play.get("type") or {}).get("text") or "").lower():
+                    notices.append(
+                        {
+                            "kind": "penalty_cancelled",
+                            "key": f"penalty_cancelled:{side}:{minute}",
+                            "side": side,
+                            "minute": minute,
+                            "clock": clock,
+                        }
+                    )
+            else:
+                award(side, minute, clock)["var"] = True
+        elif m := _GOAL_OVERTURNED_RE.match(text):
+            play_id = str(play.get("id") or "")
+            notices.append({
+                "kind": "goal_cancelled", "key": f"goal_cancelled:{play_id or entry.get('sequence')}",
+                "goal_id": play_id, "player": m.group(1).strip(), "side": _side_of(m.group(2), teams) or "",
+                "clock": clock, "text": text,
+            })
+
+    home_id = teams.get("home", {}).get("id", "")
+    for ke in summary.get("keyEvents") or []:
+        slug = ((ke.get("type") or {}).get("type") or "").lower()
+        if slug not in _PENALTY_OUTCOMES:
+            continue
+        team_id = str((ke.get("team") or {}).get("id") or "")
+        text = str(ke.get("text") or "")
+        keeper = _SAVED_BY_RE.search(text)
+        notices.append({
+            "kind": "penalty_missed", "key": f"penalty_missed:{ke.get('id') or text[:40]}",
+            "outcome": _PENALTY_OUTCOMES[slug], "player": _participant(ke, 0),
+            "side": ("home" if team_id == home_id else "away") if team_id and home_id else "",
+            "keeper": keeper.group(1).strip() if keeper else "",
+            "clock": str((ke.get("clock") or {}).get("displayValue") or ""), "text": text,
+        })
+    return notices
+
+
+def shirt_numbers(rosters: list[dict[str, Any]]) -> dict[str, str]:
+    """{ESPN athlete id: shirt number} for both squads."""
+    out: dict[str, str] = {}
+    for team in rosters or []:
+        for entry in team.get("roster") or []:
+            athlete_id = str((entry.get("athlete") or {}).get("id") or "")
+            if athlete_id and entry.get("jersey") not in (None, ""):
+                out[athlete_id] = str(entry.get("jersey"))
+    return out
 
 
 def _fold(name: str) -> str:
@@ -709,6 +915,26 @@ def parse_boxscore(boxscore: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def feed_position(summary: dict[str, Any]) -> int | None:
+    """How far this copy of a match's summary has got: the highest ``sequence``
+    of its commentary (the number of lines when none carries one), None with
+    no commentary at all.
+
+    The header's clock turns once a minute and ESPN's edge can serve a copy a
+    few seconds older than the one just read: the same minute on top, a goal
+    fewer in the list and on the scoreboard, which is also what a goal ruled
+    out looks like. The commentary is written line after line (on the match
+    recorded live on 2026-12-14, 93 copies: never a line fewer than the copy
+    before, and a goal's own line in the copy that first lists the goal), so
+    of two copies of one minute the one with the lower number is the older.
+    """
+    lines = [c for c in summary.get("commentary") or [] if isinstance(c, dict)]
+    if not lines:
+        return None
+    numbered = [int(c["sequence"]) for c in lines if isinstance(c.get("sequence"), int | float)]
+    return max(numbered) if numbered else len(lines)
+
+
 def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> dict[str, Any] | None:
     """Events + team stats for one fixture, or None when ESPN has no such match.
 
@@ -732,6 +958,7 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
         home_side, _ = _sides(comp.get("competitors") or [])
         home_id = str((home_side.get("team") or {}).get("id") or "")
         score, clock, state = _score_and_clock(comp)
+        header_score = list(score) if score is not None else None
         events = parse_key_events(summary.get("keyEvents") or [], home_id)
         derived = score_from_events(events)
         if score is None:
@@ -756,9 +983,29 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
         rosters = summary.get("rosters") or []
         player_stats = parse_rosters(rosters, events, clock_minute) if rosters else {}
         has_players = bool(player_stats.get("home") or player_stats.get("away"))
+        # What only the cards read (the commentary's notices, the two clubs,
+        # the shirt numbers) is read apart: a line of commentary nobody has
+        # seen yet must not cost the score and the events of every tick.
+        notices: list[dict[str, Any]] = []
+        teams: dict[str, dict[str, str]] = {}
+        position: int | None = None
+        try:
+            position = feed_position(summary)
+            shirts = shirt_numbers(rosters)
+            for goal in events:
+                if goal.get("type") == "goal" and shirts.get(goal.get("player_id", "")):
+                    goal["shirt"] = shirts[goal["player_id"]]
+            teams = match_teams(summary)
+            notices = parse_notices(summary)
+        except Exception:  # noqa: BLE001 - said in the log; the score and the events go on
+            log.exception("ESPN's commentary of %s vs %s could not be read for the cards", home, away)
         return {
             "espn_id": event.get("id"),
             "events": events,
+            "notices": notices,
+            "teams": teams,
+            "header_score": header_score,
+            "position": position,
             "statistics": parse_boxscore(summary.get("boxscore") or {}),
             "player_stats": player_stats if has_players else {},
             "fetched": {"events": True, "statistics": True, "player_stats": has_players},

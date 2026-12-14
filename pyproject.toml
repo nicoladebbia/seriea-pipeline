@@ -63,6 +63,9 @@ dependencies = [
     # config/bankroll.yaml (the risk limits): without PyYAML scripts/betting/bankroll_loader.py
     # falls back to its hardcoded copy of them.
     "pyyaml>=6.0",
+    # scripts/pipeline/match_cards.py draws the Telegram picture cards (goal, half time,
+    # full time). Without it every card falls back to its text form with an ERROR in the log.
+    "pillow>=13.0",
 ]
 
 [project.optional-dependencies]

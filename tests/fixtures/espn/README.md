@@ -121,3 +121,82 @@ for season, event_id in MATCHES:
     write(OUT / f"archive_summary_{season}_{event_id}.json.gz", trim_summary(summary))
     write(OUT / f"archive_scoreboard_{season}_{day_file.name}", trim_scoreboard(read(day_file), event_id))
 ```
+
+## Live-card specimens (`live_cards/`, 2026-12-14)
+
+What the live Telegram cards are tested on (`tests/test_live_cards.py`, the bottom of `tests/test_live_espn.py`):
+ESPN's own summaries, cut to the keys the live path reads. A cut is kept only when every reader of that path gives the
+same answer for the whole summary and for the cut one (`parse_key_events`, `parse_notices`, `match_teams`,
+`parse_boxscore`, `shirt_numbers`, the header's score and clock): the script that cut them asserts it.
+
+| file | match | what it holds |
+|---|---|---|
+| `summary_401875107.json.gz` | Fiorentina 3-1 Cagliari, 2026-12-07 | a header from a cross, a goal nobody assisted, a straight red (87'), a goal on a fast break at 90'+2', added time 2 and 4 minutes |
+| `summary_736855.json.gz` | Fiorentina 2-2 Bologna, 2025-10-26 | two penalties given for handball (one by the VAR, at 90'+1') and scored, a penalty taken back by the VAR (47'), a goal ruled out before it was ever listed (66'), a second yellow (83') |
+| `summary_737028.json.gz` | Pisa 1-2 AC Milan, 2026-02-13 | a penalty won by a named man and put against the post, a second yellow at 90'+1' |
+| `summary_736795.json.gz` | Pisa 0-1 AS Roma, 2025-08-30 | "GOAL OVERTURNED BY VAR" for a goal by the man who had scored six minutes before |
+| `live_401874783_*.json.gz` | Juventus v Monza, 2026-12-14, recorded WHILE it was played | the feed in play: a goal first seen with nobody among its participants but the scorer (the sentence names the man who made it), the same goal half a minute later, a half given "0 minutes of added time", the header's own live status |
+
+An archive is the match after its last whistle. Two things it cannot hold are rebuilt in the tests from the match's own
+events, and the tests say so where they do it: the feed before the VAR rules a goal out (the goal still listed, no
+"overturned" line yet) and the award of a penalty the VAR then takes back (the feed drops an award's lines when it is
+overturned).
+
+The cut (run from a checkout that has the archive; the live frames are ESPN's `summary?event=` answer as saved):
+
+```python
+def keep(d, *keys):
+    return {k: d[k] for k in keys if isinstance(d, dict) and k in d}
+
+
+def team(t):
+    out = keep(t or {}, "id", "displayName", "shortDisplayName", "name", "location", "abbreviation", "color", "alternateColor")
+    logos = (t or {}).get("logos") or []
+    if logos:
+        out["logos"] = [keep(logos[0], "href")]
+    return out
+
+
+def cut(s):
+    comp = s["header"]["competitions"][0]
+    status = comp.get("status") or {}
+    header = {"id": s["header"].get("id"), "competitions": [{
+        "id": comp.get("id"), "date": comp.get("date"),
+        "status": {"type": keep(status.get("type") or {}, "state", "detail", "shortDetail", "completed", "name"),
+                   **keep(status, "displayClock", "period")},
+        "competitors": [{**keep(c, "homeAway", "score", "id"), "team": team(c.get("team"))}
+                        for c in comp.get("competitors") or []],
+    }]}
+    key_events = []
+    for k in s.get("keyEvents") or []:
+        e = keep(k, "id", "text", "wallclock")
+        e["type"] = keep(k.get("type") or {}, "id", "text", "type")
+        e["clock"] = keep(k.get("clock") or {}, "displayValue", "value")
+        if k.get("team"):
+            e["team"] = keep(k["team"], "id", "displayName")
+        if k.get("participants"):
+            e["participants"] = [{"athlete": keep(p.get("athlete") or {}, "id", "displayName")} for p in k["participants"]]
+        key_events.append(e)
+    commentary = []
+    for c in s.get("commentary") or []:
+        e = keep(c, "sequence", "text")
+        e["time"] = keep(c.get("time") or {}, "displayValue")
+        play = c.get("play") or {}
+        if play:
+            e["play"] = {**keep(play, "id"), "type": keep(play.get("type") or {}, "id", "text", "type")}
+        commentary.append(e)
+    box = {"teams": [{**keep(t, "homeAway"), "team": keep(t.get("team") or {}, "id", "displayName"),
+                      "statistics": [keep(x, "name", "displayValue") for x in t.get("statistics") or []]}
+                     for t in (s.get("boxscore") or {}).get("teams") or []]}
+    rosters = [{**keep(r, "homeAway"), "team": keep(r.get("team") or {}, "id", "displayName"),
+                "roster": [{**keep(p, "jersey", "starter", "subbedIn", "subbedOut"),
+                            "athlete": keep(p.get("athlete") or {}, "id", "displayName", "shortName"),
+                            "position": keep(p.get("position") or {}, "abbreviation")}
+                           for p in r.get("roster") or []]}
+               for r in s.get("rosters") or []]
+    return {"header": header, "keyEvents": key_events, "commentary": commentary, "boxscore": box, "rosters": rosters}
+```
+
+`tests/fixtures/lega/` holds the league's own answers the player-picture client is tested on
+(`tests/test_lega_seriea.py`): the competition page, eight fixtures of the season's list, one match's line-ups.
+

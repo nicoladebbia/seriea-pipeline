@@ -376,6 +376,26 @@ def shot_situation(text: str, play_type: str) -> str:
     return "regular"
 
 
+def shot_wording(text: str, play_type: str) -> dict[str, Any]:
+    """Everything the feed's sentence says about how a shot was taken: the
+    shot table's situation / body part / zone, how the pass came and who made
+    it. The one reader of that sentence: a row of the shot table and the live
+    goal card (``scripts.data.live_cards.goal_wording``) both call it."""
+    lowered = text.lower()
+    situation = shot_situation(text, play_type)
+    assist = _ASSIST_RE.search(text)
+    return {
+        "situation": situation,
+        "body_part": shot_body_part(text, play_type),
+        "zone": shot_zone(text),
+        "from_cross": "with a cross" in lowered,
+        "from_through_ball": "with a through ball" in lowered,
+        "from_headed_pass": "with a headed pass" in lowered,
+        "is_fast_break": situation == "fast-break",
+        "assist": assist.group(1).strip() if assist else None,
+    }
+
+
 def shot_xy(x: Any, y: Any) -> tuple[float | None, float | None]:
     """ESPN play coordinates -> (shot_x, shot_y) in the shot tables' convention.
 
@@ -541,16 +561,14 @@ def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]
             people = _people_in_wording(shot.attempt, text, ids)
         shooter_id, shooter = people[0] if people else (None, "")
         assist_id, assister = people[1] if len(people) > 1 else (None, "")
-        body = shot_body_part(text, play_type)
-        situation = shot_situation(text, play_type)
-        zone = shot_zone(text)
+        wording = shot_wording(text, play_type)
+        body, situation, zone = wording["body_part"], wording["situation"], wording["zone"]
         x, y = shot_xy(play.get("fieldPositionX"), play.get("fieldPositionY"))
         if x is not None and y is not None:
             distance: float | None = round(math.hypot(x, y - 50.0), 3)
             angle: float | None = round(math.degrees(math.atan2(abs(y - 50.0), x)), 3)
         else:
             distance = angle = None
-        lowered = text.lower()
         rows.append(
             {
                 "season": match.season,
@@ -578,7 +596,7 @@ def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]
                 "is_penalty": int(situation == "penalty"),
                 "is_freekick": int(situation == "free-kick"),
                 "is_set_piece": int(situation in ("corner", "set-piece", "free-kick")),
-                "is_fast_break": int(situation == "fast-break"),
+                "is_fast_break": int(wording["is_fast_break"]),
                 "xg_predicted": None,
                 "source": SOURCE,
                 # what only this feed says about the shot
@@ -586,9 +604,9 @@ def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]
                 "added_time": added,
                 "period": _period(play, minute),
                 "zone": zone,
-                "from_cross": int("with a cross" in lowered),
-                "from_through_ball": int("with a through ball" in lowered),
-                "from_headed_pass": int("with a headed pass" in lowered),
+                "from_cross": int(wording["from_cross"]),
+                "from_through_ball": int(wording["from_through_ball"]),
+                "from_headed_pass": int(wording["from_headed_pass"]),
                 "assist_player_id": assist_id,
                 "assist_player_name": assister or None,
             }

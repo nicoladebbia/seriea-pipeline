@@ -444,11 +444,23 @@ def _telegram_payloads(monkeypatch, transports, build, tmp_path) -> list[str]:
     seen: list[dict] = []
 
     def _fake_urlopen(req, timeout=None):
-        seen.append(json.loads(req.data.decode()))
+        if "multipart/form-data" in (req.get_header("Content-type") or ""):
+            # a picture: its caption is the card's text, sent under the same parser
+            fields = _multipart_fields(req.data)
+        else:
+            fields = json.loads(req.data.decode())
+        if isinstance(fields.get("media"), str):  # a replaced picture carries its caption inside
+            fields = json.loads(fields["media"])
+        elif isinstance(fields.get("media"), dict):
+            fields = fields["media"]
+        # an edit of a picture's caption is a card too: the same parser reads it
+        seen.append({"text": fields.get("text") or fields.get("caption") or "",
+                     "parse_mode": fields.get("parse_mode")})
         raise RuntimeError("captured, never delivered")
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
     monkeypatch.setattr(N, "_notify_telegram", real_telegram)
+    monkeypatch.setattr(N, "_telegram_call", transports.call)
     monkeypatch.setattr(N, "_notify_macos", lambda *a, **k: False)
     monkeypatch.setattr(N, "_sending_suppressed", lambda: False)
     monkeypatch.setattr(N, "_load_env_key",
@@ -460,6 +472,18 @@ def _telegram_payloads(monkeypatch, transports, build, tmp_path) -> list[str]:
 
     build(monkeypatch, tmp_path)
     return [c["text"] for c in seen if c.get("parse_mode") == "HTML"]
+
+
+def _multipart_fields(body: bytes) -> dict[str, str]:
+    """The text fields of a multipart/form-data body (a picture's own bytes left out)."""
+    boundary = body.split(b"\r\n", 1)[0]
+    fields: dict[str, str] = {}
+    for part in body.split(boundary)[1:-1]:
+        head, _, value = part.strip(b"\r\n").partition(b"\r\n\r\n")
+        name = re.search(rb'name="([^"]+)"', head)
+        if name and b"filename=" not in head:
+            fields[name.group(1).decode()] = value.decode("utf-8")
+    return fields
 
 
 def _assert_telegram_parseable(text: str, label: str) -> None:
@@ -524,6 +548,11 @@ def _build_health_state_change(monkeypatch, tmp_path):
     })
 
 
+# A stand-in for a rendered card: the transport reads its first bytes to name
+# the upload and never opens it.
+_PICTURE = b"\xff\xd8\xff\xe0" + b"card" * 8
+
+
 _CARD_BUILDERS = [
     ("no_action", lambda mp, tp: N.notify_no_action([_NASTY, "Roma vs Lecce"])),
     ("no_action_on_paper", lambda mp, tp: N.notify_no_action(
@@ -555,6 +584,48 @@ _CARD_BUILDERS = [
                                                  "commentary": "cruising & fine"}]})),
     ("goal_no_bet", lambda mp, tp: N.notify_goal(_NASTY, "Dybala", "AS Roma", 1, 0, 30, True)),
     ("full_time_no_bet", lambda mp, tp: N.notify_full_time(_NASTY, 2, 1)),
+    # The live cards of 2026-12-14. A picture's caption goes through the same
+    # parser as a text card, and so does the caption an edit writes.
+    ("goal_picture", lambda mp, tp: N.notify_goal(
+        _NASTY, "Dybala <10>", "AS Roma & Co", 1, 0, 92, True, clock="90'+2'",
+        how="Header from the centre of the box <b>", assist="Á. Jiménez (cross) & co", photo=_PICTURE)),
+    ("goal_picture_with_bet", lambda mp, tp: N.notify_goal(
+        _NASTY, "Dybala", "AS Roma", 2, 1, 47, True, clock="45'+2'", how="Penalty", photo=_PICTURE,
+        bet_context={"has_bets": True, "bets": [{"selection": "OVER 2.5 <x>", "odds": 1.9, "stake": 10,
+                                                 "is_winning": True, "commentary": "in & done"}]})),
+    ("own_goal", lambda mp, tp: N.notify_goal(
+        _NASTY, "Kabasele <5>", "Udinese & Co", 1, 0, 17, True, clock="17'", how="Own goal", own_goal=True)),
+    ("half_time_picture", lambda mp, tp: N.notify_half_time(
+        _NASTY, 3, 1, scorers={"home": ["Pulisic <11> 12'", "Leão 45'+2'"], "away": ["Lautaro & co 30' (pen)"]},
+        stats=[("Shots", "9", "4"), ("Possession <%>", "55%", "45%"), ("Corners", "3", "1"), ("Fouls & co", "7", "9")],
+        photo=_PICTURE)),
+    ("half_time_text", lambda mp, tp: N.notify_half_time(_NASTY, 0, 0)),
+    ("added_time", lambda mp, tp: N.notify_added_time(_NASTY, 4, 2, 1, 1)),
+    ("red_card", lambda mp, tp: N.notify_red_card(
+        _NASTY, "Mancini <23>", "AS Roma & Co", "60'", 1, 0, second_yellow=True, has_bet=True, bet_count=2)),
+    ("penalty_var", lambda mp, tp: N.notify_penalty(
+        _NASTY, "AC Milan & Co", "45'+1'", 0, 0, player="Giménez <7>", var=True)),
+    ("penalty_handball", lambda mp, tp: N.notify_penalty(
+        _NASTY, "Bologna", "70'", 1, 1, conceded_by="Pongračić <5> & co", reason="handball")),
+    ("penalty_saved", lambda mp, tp: N.notify_penalty_missed(
+        _NASTY, "Kean <20>", "Fiorentina & Co", "33'", "saved", 0, 0, keeper="Skorupski <1>")),
+    ("penalty_woodwork", lambda mp, tp: N.notify_penalty_missed(_NASTY, "", "Pisa", "88'", "woodwork", 1, 2)),
+    ("penalty_cancelled", lambda mp, tp: N.notify_penalty_cancelled(_NASTY, "Fiorentina & <Co>", "12'", 0, 0)),
+    # two payloads: the edit of the goal's own card, then the line that says so
+    ("goal_cancelled", lambda mp, tp: N.notify_goal_cancelled(
+        _NASTY, "Soulé <18>", "AS Roma & Co", "61'", 1, 0, announced=(2, 0), message_id=4321)),
+    ("goal_cancelled_text_card", lambda mp, tp: N.notify_goal_cancelled(
+        _NASTY, "Soulé <18>", "AS Roma & Co", "61'", 1, 0, announced=(2, 0), message_id=4321, transport="text")),
+    ("goal_stands", lambda mp, tp: N.notify_goal_stands(
+        _NASTY, "Soulé <18>", "AS Roma & Co", "61'", 2, 0, announced=(2, 0), message_id=4321)),
+    ("full_time_picture", lambda mp, tp: N.notify_full_time(
+        _NASTY, 2, 6, scorers={"home": ["Šutalo <4> 7' (OG)"], "away": ["Taylor & co 2'", "Isaksen 13'"]},
+        stats=[("Shots", "9", "16"), ("On target <x>", "1", "8")], photo=_PICTURE)),
+    ("full_time_picture_with_bet", lambda mp, tp: N.notify_full_time(
+        _NASTY, 2, 1, scorers={"home": ["Dybala <10> 30'"], "away": []}, photo=_PICTURE,
+        bet_context={"has_bets": True, "bets": [
+            {"selection": "OVER 1.5 <x>", "odds": 1.8, "stake": 10, "is_winning": True},
+            {"selection": "OVER 3.5 & more", "odds": 2.8, "stake": 10, "is_winning": False}]})),
     # The realistic carrier of a stray '<': an exception repr in a failure card.
     ("scheduler_failure", lambda mp, tp: N.notify_scheduler_failure(
         _NASTY, error="boom <class 'ValueError'> & <Response [403]>")),
@@ -580,6 +651,13 @@ def test_the_bytes_we_post_are_html_telegram_accepts(monkeypatch, tmp_path, labe
     assert payloads, f"{label} built no Telegram payload"
     for text in payloads:
         _assert_telegram_parseable(text, label)
+    if "picture" in label:
+        # the picture is tried once, then the text card (three tries, then one without HTML)
+        assert len(payloads) >= 2 and payloads[0] == payloads[1], f"{label}: the caption is not the text card"
+        assert len(payloads[0]) <= N.MAX_TG_CAPTION
+    if label.startswith("goal_cancelled"):
+        assert "<s>" in payloads[0] and "Ruled out after a VAR review" in payloads[0]
+        assert "<s>" not in payloads[-1] and "is ruled out after a VAR review" in payloads[-1]
 
 
 @pytest.mark.parametrize("label,build", _CARD_BUILDERS)
