@@ -503,15 +503,17 @@ def attach_prices(match_key: str, payload: dict, league: str = "serie_a") -> dic
     priced = rank_candidates(price_rows(rows, book), band)
     payload["pick"] = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates,
                                        band=band, priced=priced)
-    payload["pick"]["paper"] = [_pick_view(c) for c in paper_candidates(payload["pick"], priced)]
+    slate = _read(PICKS_FILE, {}) or {}
+    stored = next((p for p in slate.get("picks") or [] if p.get("match") == match_key), None)
+    day = (stored or {}).get("date") or str(payload.get("kickoff_utc") or "")[:10]
+    held = _journaled_families(match_key, day) if day else {}
+    payload["pick"]["paper"] = [_paper_view(c) for c in paper_candidates(payload["pick"], priced, held)]
     payload["shortlist"] = build_shortlist(priced, match_key=match_key, slip=slip, cfg=cfg,
                                            promo_state=promo_state, bankroll=bankroll,
                                            betting_enabled=betting_enabled,
                                            kickoff=payload.get("kickoff_utc"))
     payload["shortlist"]["band"] = [band[0], OVERCONFIDENCE_CAP]
     payload["shortlist"]["pending_stakes"] = round(pending, 2)
-    slate = _read(PICKS_FILE, {}) or {}
-    stored = next((p for p in slate.get("picks") or [] if p.get("match") == match_key), None)
     if stored is not None:
         payload["pick"]["generated_at"] = slate.get("generated_at")
         for k in ("journaled_bet_id", "prices_fetched_at"):
@@ -964,6 +966,8 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
 
     picks, n_journaled = [], 0
     to_record: list[dict] = []   # fixtures inside the T-30 window: every priced row, for the priced-row record
+    from scripts.betting.bet_journal import _load_journal
+    paper_bets = dict(_load_journal(PICKS_JOURNAL_PATH).get("bets") or {})
     for pred in preds:
         if not isinstance(pred, dict) or pred.get("league", "serie_a") != league:
             continue
@@ -995,9 +999,12 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
                      "league": league, "home_team": pred.get("home_team"), "away_team": pred.get("away_team"),
                      "prices_fetched_at": (ev or {}).get("fetched_at")})
         # what the T-30 run takes on paper for this match, in journal order: the
-        # card and the journal read this one list
-        paper = paper_candidates(line, priced)
-        line["paper"] = [_pick_view(c) for c in paper]
+        # card and the journal read this one list. It knows what an earlier run
+        # inside the window already took (a family's line is the first taken),
+        # so it never names a line the journal will not hold.
+        held = _journaled_families(match_key, pred.get("date") or today, paper_bets)
+        paper = paper_candidates(line, priced, held)
+        line["paper"] = [_paper_view(c) for c in paper]
         if journal and ko and timedelta(0) <= (ko - now) <= timedelta(hours=PICK_JOURNAL_WINDOW_H):
             to_record.append({"match": match_key, "date": pred.get("date") or today, "kickoff": ko, "league": league,
                               "home_team": pred.get("home_team"), "away_team": pred.get("away_team"),
@@ -1008,14 +1015,12 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
             # add_bet dedups match+selection; edges above its cap are rejected there
             ids = []
             real_ids = []
-            held = _journaled_families(match_key, pred.get("date") or today)
             for cand in paper:
-                mine = (cand.get("market_key"), cand.get("selection"), _deaccent(cand.get("player") or ""))
-                theirs = held.get(outcome_family(cand.get("market_key"), cand.get("selection"), cand.get("player")))
-                if theirs is not None and theirs != mine:
-                    # an earlier run inside the window took another line of this
-                    # family (the price moved and another threshold ranks first
-                    # now): the family has its one line
+                if cand.get("held"):
+                    # an earlier run's line whose price has left the band: it
+                    # stands as it was taken, at the price it was taken at
+                    if cand["held"] not in ids:
+                        ids.append(cand["held"])
                     continue
                 bet_id = journal_lean(match_key, pred.get("date") or today, cand, league, placed_at=now)
                 if bet_id and bet_id not in ids:
@@ -1059,15 +1064,17 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
     return out
 
 
-def paper_candidates(line: dict, ranked: list[dict] | None = None) -> list[dict]:
+def paper_candidates(line: dict, ranked: list[dict] | None = None,
+                     held: dict[tuple, dict] | None = None) -> list[dict]:
     """What a T-30 run would journal on paper for a built line (see
     ``_journal_candidates``): the slate, the match page and the /picks card all
     show this list, so none of them names a paper bet the journal does not take."""
     lean = line.get("pick") if line.get("label") == LABEL_LEAN else line.get("lean")
-    return _journal_candidates(line, lean, ranked)
+    return _journal_candidates(line, lean, ranked, held)
 
 
-def _journal_candidates(line: dict, lean: dict | None, ranked: list[dict] | None = None) -> list[dict]:
+def _journal_candidates(line: dict, lean: dict | None, ranked: list[dict] | None = None,
+                        held: dict[tuple, dict] | None = None) -> list[dict]:
     """What the T-30 run paper-journals for one match, in order: the headline
     (even below the band — it is what the card shows), the best exotic angle,
     then every other angle INSIDE the credible band. An angle below the band is
@@ -1078,23 +1085,44 @@ def _journal_candidates(line: dict, lean: dict | None, ranked: list[dict] | None
     2026-12-14 only the lists the card displays were read (six alternatives,
     three exotics): a match with twenty in-band player rows journaled the two
     or three that happened to be on the card, about eight prop picks a round,
-    and a prop market was years from the bar's 50 settled. Without it (an older
-    caller) the display lists are read, as before.
+    and a prop market was years from the bar's 50 settled. Without it, a line
+    read back from the slate file answers with its own ``paper`` list (what the
+    run that built it took: the T-30 ticket's count asks this way), and a line
+    with no such list with the display lists, as before.
 
     One entry per selection, and ONE line per outcome family, the best-ranked
     (``outcome_family``): a player's shots over 0.5 and over 1.5 are one event
-    seen twice, and two rows of it in the record count one result as two."""
+    seen twice, and two rows of it in the record count one result as two.
+
+    ``held``: outcome family -> the line the pick journal already holds for
+    this fixture (``_journaled_families``). A match is journaled by two or
+    three runs and the price moves between them: the family's line is the
+    first one taken. When another line of a held family ranks first now, the
+    list names the journal's line in its place (``_the_journals_line``), so it
+    never names a line the journal will not hold: the first version filtered
+    the journal's writes alone, and the slate, the card and the match page
+    listed a bet nobody had taken."""
+    if ranked is None and isinstance(line.get("paper"), list):
+        return [c for c in line["paper"] if isinstance(c, dict)]
     out: list[dict] = []
     seen: set[tuple] = set()
     families: set[tuple] = set()
     head = [lean, (line.get("exotic") or [None])[0]]
     pool = ranked if ranked is not None else (line.get("alternatives") or []) + (line.get("exotic") or [])
     rest = [c for c in pool if c.get("in_band")]
+    priced_as = {_journal_line(c): c for c in reversed(pool)} if held else {}
     for cand in head + rest:
         if not cand or not cand.get("market_key"):
             continue
-        key = (cand.get("market_key"), cand.get("selection"), cand.get("player"))
         family = outcome_family(cand.get("market_key"), cand.get("selection"), cand.get("player"))
+        theirs = (held or {}).get(family)
+        if theirs is not None and theirs["line"] != _journal_line(cand):
+            # an earlier run took another line of this family (the price moved
+            # and another threshold ranks first now): the family has its line
+            cand = _the_journals_line(priced_as.get(theirs["line"]), theirs)
+            if cand is None:
+                continue
+        key = (cand.get("market_key"), cand.get("selection"), cand.get("player"))
         if key in seen or family in families:
             continue
         seen.add(key)
@@ -1103,22 +1131,65 @@ def _journal_candidates(line: dict, lean: dict | None, ranked: list[dict] | None
     return out
 
 
-def _journaled_families(match_key: str, date: str) -> dict[tuple, tuple]:
-    """Outcome family -> the (market, selection, player) the pick journal
-    already holds for this fixture (its clubs AND its day). A T-30 run prices
+def _journal_line(cand: dict) -> tuple:
+    """(market, selection, folded player): how a line is told from another of
+    its family, in a candidate and in a journal row alike."""
+    return (cand.get("market_key"), cand.get("selection"), _deaccent(cand.get("player") or ""))
+
+
+def _the_journals_line(now: dict | None, theirs: dict) -> dict | None:
+    """The line the journal holds for a family, as this run names it.
+
+    Still inside the band, it is a candidate like any other and is taken again
+    at this run's price (what a second run has always done with a line it still
+    selects). Outside it, it stands as taken: the list shows it at the journal's
+    own price and the run writes nothing (``held`` = its bet id), or the row of
+    a paper bet would be re-priced to a price nobody selected. A line the feed
+    no longer prices has no row to show and is left off the list; the journal
+    still holds it."""
+    if now is None:
+        return None
+    if now.get("in_band"):
+        return now
+    odds = theirs.get("odds")
+    return {**now, "odds": odds, "book": theirs.get("book"), "edge_pct": theirs.get("edge_pct"),
+            "implied_pct": round(100.0 / odds, 1) if isinstance(odds, int | float) and odds > 1 else None,
+            "priced_at": theirs.get("priced_at"), "price_source": theirs.get("price_source"),
+            "held": theirs["bet_id"]}
+
+
+def _paper_view(c: dict) -> dict:
+    """A paper candidate as the slate keeps it; ``held`` (the journal's bet id)
+    only on a line an earlier run took and this one left as it was."""
+    view = _pick_view(c)
+    if c.get("held"):
+        view["held"] = c["held"]
+    return view
+
+
+def _journaled_families(match_key: str, date: str, bets: dict | None = None) -> dict[tuple, dict]:
+    """Outcome family -> the line the pick journal already holds for this
+    fixture (its clubs AND its day): ``line`` (market, selection, folded
+    player), its ``bet_id`` and the price it was taken at. A T-30 run prices
     every fixture inside three hours, so a match is journaled by two or three
-    runs; the family's line is the first one taken."""
+    runs; the family's line is the first one taken. ``bets``: the journal's
+    rows by id when the caller has read them (a slate build reads once)."""
     from scripts.betting.bet_journal import _load_journal
-    held: dict[tuple, tuple] = {}
-    for bet in (_load_journal(PICKS_JOURNAL_PATH).get("bets") or {}).values():
+    if bets is None:
+        bets = _load_journal(PICKS_JOURNAL_PATH).get("bets") or {}
+    held: dict[tuple, dict] = {}
+    for bet_id, bet in bets.items():
         if bet.get("match") != match_key or str(bet.get("date") or "")[:10] != str(date)[:10]:
             continue
-        player = (bet.get("extra") or {}).get("player")
+        extra = bet.get("extra") or {}
+        player = extra.get("player")
         selection = bet.get("selection") or ""
         if player:  # journal_lean wrote "Player Over 0.5"
             selection = selection.replace(f"{player} ", "", 1)
-        held.setdefault(outcome_family(bet.get("market"), selection, player),
-                        (bet.get("market"), selection, _deaccent(player or "")))
+        held.setdefault(outcome_family(bet.get("market"), selection, player), {
+            "line": (bet.get("market"), selection, _deaccent(player or "")), "bet_id": bet_id,
+            "odds": bet.get("odds"), "book": bet.get("bookmaker"), "edge_pct": bet.get("edge_pct"),
+            "priced_at": extra.get("priced_at"), "price_source": extra.get("price_source")})
     return held
 
 

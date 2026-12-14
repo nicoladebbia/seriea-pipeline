@@ -994,11 +994,37 @@ def test_a_later_run_does_not_take_a_second_line_of_a_count_already_journaled(sl
             for outcome in market["outcomes"]:
                 if outcome["description"] == "Gustav Isaksen" and outcome["point"] in (1.0, 1.5):
                     outcome["price"] = 2.5
-    P.build_picks("serie_a", journal=True, now=LAZIO_T30)
+    out = P.build_picks("serie_a", journal=True, now=LAZIO_T30)
     second = get_pending_bets(journal_path=P.PICKS_JOURNAL_PATH)
     isaksen = [(b["extra"]["line"], b["odds"]) for b in second if b["extra"]["player"] == "Gustav Isaksen"]
     assert isaksen == [(1.5, 3.1)], "the line taken at T-40 stands; Over 0.5 is the same count"
     assert len(second) == len(first)
+
+    # and the slate names what the journal holds, never the line it passed over:
+    # the first version filtered the journal's writes alone, and the card and
+    # the match page listed Over 0.5, a bet nobody had taken
+    (line,) = out["picks"]
+    named = {(c["player"], c["selection"]) for c in line["paper"]}
+    assert named == {(b["extra"]["player"], b["selection"].replace(f"{b['extra']['player']} ", "")) for b in second}
+    assert sorted(line["journaled_bet_ids"]) == sorted(b["bet_id"] for b in second)
+    (his,) = [c for c in line["paper"] if c["player"] == "Gustav Isaksen"]
+    (row,) = [b for b in second if b["extra"]["player"] == "Gustav Isaksen"]
+    assert his["selection"] == "Over 1.5" and his["held"] == row["bet_id"]
+    assert (his["odds"], his["edge_pct"]) == (3.1, row["edge_pct"]), "at the price it was taken at, not today's 2.5"
+    assert [c for c in line["paper"] if c.get("held")] == [his], "a line still in the band is taken again, unmarked"
+
+    from scripts.pipeline import telegram_bot as TB
+    from web import match_page
+
+    card = [(c["player"], c["selection"], c["odds"]) for c in TB._paper_bets(line, line["pick"])]
+    assert ("Gustav Isaksen", "Over 1.5", 3.1) in card and len(card) == len(second)
+    angles = match_page.paper_angles(line, LAZIO_T30)
+    assert {(a["player"], a["selection"]) for a in angles} == named
+
+    # the match page prices the match again at every request: it asks the journal too
+    payload = {**copy.deepcopy(PAYLOADS["Lazio vs Roma"]), "kickoff_utc": line["kickoff_utc"]}
+    P.attach_prices("Lazio vs Roma", payload)
+    assert {(c["player"], c["selection"]) for c in payload["pick"]["paper"]} == named
 
 
 def test_the_card_and_the_match_page_list_what_the_journal_takes(slate):
@@ -1026,6 +1052,77 @@ def test_the_card_and_the_match_page_list_what_the_journal_takes(slate):
     # a slate file written before the key existed is read as it was
     old = {k: v for k, v in line.items() if k != "paper"}
     assert len(match_page.paper_angles(old, LAZIO_T30)) == len(TB._paper_bets(old, lean)) < len(journaled)
+
+
+def test_the_card_gives_the_engines_reason_under_a_lean_read_from_the_paper_list(tmp_path, monkeypatch):
+    """The card found the lean among its paper bets with ``a is lean``. The paper
+    list holds copies, so that was never true for a slate that carries the
+    list, and the engine's reason for refusing the same bet left the card."""
+    from scripts.pipeline import telegram_bot as TB
+
+    slip = {
+        "near_misses": [
+            {
+                "match": "Lazio vs Roma",
+                "market": "O/U 2.5",
+                "selection": "Over 2.5",
+                "reason": "below_min_edge",
+                "edge_pct": 1.8,
+                "min_edge": 7.0,
+                "max_edge": 10.0,
+            }
+        ]
+    }
+    rows = [{"group": "Gol", "bet_type": "Under/over", "selection": "Over 2.5", "probability_pct": 58.0, "tier": "A"}]
+    book = {("totals", "over", 2.5, None): {"odds": 1.8, "book": "b", "avg": 1.75, "n_books": 9}}
+    priced = P.rank_candidates(P.price_rows(rows, book), (3.0, 7.0))
+    line = P.build_match_pick("Lazio vs Roma", rows, book, slip=slip, candidates={}, band=(3.0, 7.0), priced=priced)
+    assert line["label"] == P.LABEL_LEAN and line["pick"]["engine_note"]
+    line["paper"] = [P._paper_view(c) for c in P.paper_candidates(line, priced)]  # as build_picks writes it
+    assert line["paper"][0] is not line["pick"] and line["paper"][0]["engine_note"] == line["pick"]["engine_note"]
+    line.update(
+        {"home_team": "Lazio", "away_team": "Roma", "date": "2026-12-13", "kickoff_utc": LAZIO_KICKOFF.isoformat()}
+    )
+
+    monkeypatch.setattr(TB, "PROJECT_ROOT", tmp_path)
+    upcoming = tmp_path / "data" / "upcoming"
+    upcoming.mkdir(parents=True)
+    doc = {"generated_at": (LAZIO_T30 - timedelta(hours=5)).isoformat(), "picks": [line]}
+    (upcoming / "picks.json").write_text(json.dumps(doc))
+    card = TB._handle_picks()
+    assert "📝 <b>Over 2.5 gol @1.80" in card and "motore: edge sotto banda" in card
+
+    # a slate written before the list existed says the same
+    (upcoming / "picks.json").write_text(
+        json.dumps({**doc, "picks": [{k: v for k, v in line.items() if k != "paper"}]})
+    )
+    assert "motore: edge sotto banda" in TB._handle_picks()
+
+
+def test_the_tickets_paper_count_is_the_journals(slate, tmp_path, monkeypatch):
+    """The T-30 ticket's footer counts a match's paper bets. It asked the
+    display lists (six alternatives, three exotics) while the journal takes the
+    whole ranked list: a slate line answers with its own ``paper`` list."""
+    from scripts.betting.bet_journal import get_pending_bets
+    from scripts.pipeline import notify
+
+    P.build_picks("serie_a", journal=True, now=LAZIO_T30)
+    journaled = len(get_pending_bets(journal_path=P.PICKS_JOURNAL_PATH))
+    doc = json.loads(P.PICKS_FILE.read_text())
+    (line,) = doc["picks"]
+    assert journaled == 11 > 1 + len(line["alternatives"])
+
+    upcoming = tmp_path / "upcoming"
+    upcoming.mkdir()
+    monkeypatch.setattr(notify, "DATA_DIR", tmp_path)
+    (upcoming / "picks.json").write_text(json.dumps(doc))
+    assert notify._paper_count_for("Lazio vs Roma") == journaled
+    assert notify._paper_count_for("Udinese vs Frosinone") == 0, "a match the file does not hold"
+
+    # a file written before the list existed is counted as it was: its display lists
+    line.pop("paper")
+    (upcoming / "picks.json").write_text(json.dumps(doc))
+    assert 0 < notify._paper_count_for("Lazio vs Roma") < journaled
 
 
 # ---------------------------------------------------------------------------

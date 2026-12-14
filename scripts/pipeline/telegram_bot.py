@@ -2452,7 +2452,10 @@ def _handle_picks(max_matches: int = 20) -> str:
             more = f" · {len(paper) - len(shown)} altre" if len(paper) > len(shown) else ""
             block.append(f"📝 <i>carta €10 l'una · {len(paper)} · {when}{more}</i>")
             for i, a in enumerate(shown):
-                note = _engine_note_it(a.get("engine_note")) if a is lean else ""
+                # by what the bet is, not by the object: the paper list holds
+                # copies of the line's candidates (`a is lean` was never true
+                # for one, and the engine's reason left the card)
+                note = _engine_note_it(a.get("engine_note")) if lean and key(a) == key(lean) else ""
                 line = _bet_line("📝", a, home, away, note)
                 if i == 0:
                     line = f"📝 <b>{_bet_line('', a, home, away).strip()}</b>{note}"
