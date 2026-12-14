@@ -157,22 +157,33 @@ def _player_tier(key: str, market: dict, role: str | None, floors_gate: dict | N
     return (TIER_A if g.get("passed") else TIER_B), g.get("skill")
 
 
-def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None = None) -> dict | None:
+def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None = None,
+               market: dict | None = None) -> dict | None:
     """Per-half probabilities with their own tier: A only where the per-half
     backtest (data/models/player_floors/halves_backtest.json) passed for this
     market; a flat timing share is tier C by construction (declared, not measured).
 
     That backtest is of STARTERS (score_halves scores a starter's 45/rest
     split). A substitute's split is the second half alone and a predicted
-    starter's is a blend of the two: neither was scored, both are C."""
+    starter's is a blend of the two: neither was scored, both are C.
+
+    A split is cut from the row's own number (``market``), so it cannot be
+    worth more than the row: C when the row is the position's base rate or the
+    model had seen the match, B at best (no skill of its own) when the number
+    is of the fit before the one the gate measured, or the man has a thin
+    history (the per-half backtest scores all starters together)."""
     if not split:
         return None
     g = (halves_gate or {}).get(key)
-    measured = isinstance(g, dict) and split.get("timing") != "flat" and (role or "starter") == "starter"
-    tier = ("A" if g.get("passed") else "B") if measured else "C"
+    source, thin = (market or {}).get("source"), bool((market or {}).get("thin"))
+    measured = (isinstance(g, dict) and split.get("timing") != "flat" and (role or "starter") == "starter"
+                and source not in ("position_base", "model_after"))
+    lesser = source == "model_earlier" or thin
+    tier = ("A" if g.get("passed") and not lesser else "B") if measured else "C"  # type: ignore[union-attr]
     return {"1h_pct": _pct(split["1h"]), "2h_pct": _pct(split["2h"]),
             "both_pct": _pct(split["both"]) if split.get("both") is not None else None,
-            "timing": split.get("timing"), "tier": tier, "skill": g.get("skill") if measured else None}  # type: ignore[union-attr]
+            "timing": split.get("timing"), "tier": tier,
+            "skill": g.get("skill") if measured and not lesser else None}  # type: ignore[union-attr]
 
 
 def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | None,
@@ -329,7 +340,7 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                     # E3 (2026-09-05): share of the side's expected count for this stat,
                     # and the per-half split (None on the position-base fallback)
                     "contribution_pct": m.get("contribution_pct"),
-                    "split": _split_row(m.get("split"), halves_gate, key, pl.get("role")),
+                    "split": _split_row(m.get("split"), halves_gate, key, pl.get("role"), m),
                 })
     if players is None:
         missing.append("player floors (no lineup or engine)" if (league or pred.get("league", "serie_a")) == "serie_a"

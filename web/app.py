@@ -2399,7 +2399,7 @@ def api_projections():
 
     # Player floor markets (shots / SoT / fouls / goal / assist per likely
     # starter). DISPLAY only; what each market is worth is in
-    # data/models/player_floors/backtest.json (player_predictions.validate).
+    # data/models/player_floors/backtest.json (player_predictions.train).
     try:
         _attach_player_floors({p.get("match"): p for p in projections})
     except Exception as e:

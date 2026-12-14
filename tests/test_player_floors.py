@@ -515,7 +515,8 @@ def test_the_base_rates_of_a_test_season_come_from_the_seasons_before_it(small_f
 
     monkeypatch.setattr(pp, "compute_position_base_rates", spy)
     pp.train(pms=_league(), rounds=20, write=False, min_test_rows=50)
-    assert seen == [["2021-2022"], ["2021-2022", "2022-2023"]]
+    # each test season against the YEAR before it: never itself, and not the seasons long before
+    assert seen == [["2021-2022"], ["2022-2023"]]
 
 
 def test_a_market_with_too_few_of_one_outcome_does_not_pass(small_fits):
@@ -682,6 +683,61 @@ def test_an_upcoming_fixture_is_not_graded_against_the_clubs_last_meeting(monkey
     shots = floors["home"][0]["markets"]["shots_o05"]
     assert "hit" not in shots and "actual" not in shots
     assert shots["tier"] == "A"  # the fit in use, a market its gate passed
+
+
+def test_the_rate_of_a_position_is_the_last_years_not_the_records():
+    """Rates drift. Scored against the rate of every earlier season a starter's
+    card market 'beat' it by 0.030; against the year before the season, by
+    0.017. The rate served to a man the model cannot price is the same one."""
+    days = pd.date_range("2023-01-07", periods=120, freq="7D")
+    table = pd.DataFrame({
+        "date": days, "season": ["old" if d < pd.Timestamp("2024-06-01") else "new" for d in days],
+        "position": "F", "is_starter": True, "minutes": 90.0, "player_id": 1, "match_id": range(120),
+        **{c: 0.0 for c in pp._RATE_COLS}})
+    # he shot in every match up to a day, and in none after it
+    table["total_shots"] = (table["date"] < pd.Timestamp("2024-06-01")).astype(float)
+    whole = compute_position_base_rates(table)[STARTER]["shots_o05"]["F"]
+    recent = pp.recent_base_rates(table)[STARTER]["shots_o05"]["F"]
+    newest = table["date"].max()
+    in_the_year = table[table["date"] > newest - pd.Timedelta(365, "D")]
+    assert recent == pytest.approx(in_the_year["total_shots"].mean()) and recent < 0.3 < whole
+    # asked as before a day: the year before THAT day
+    assert pp.recent_base_rates(table, "2024-06-01")[STARTER]["shots_o05"]["F"] == 1.0
+    assert pp._base_rates_as_of(table, pd.Timestamp("2024-06-01"))[STARTER]["shots_o05"]["F"] == 1.0
+
+
+def test_a_call_that_names_no_day_is_todays_and_is_priced_again_tomorrow(monkeypatch):
+    """The days since a man was last named are counted to the fixture's day,
+    or to today when the caller names none. The kept result was keyed on the
+    day as given (none), so a long-lived process served the first day's count."""
+    from datetime import datetime as real_datetime
+
+    class Clock(real_datetime):
+        today = real_datetime(2026, 12, 14, 9, 0, tzinfo=pp.UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.today
+
+    feat = _two_clubs(played_on="2026-12-05")
+    monkeypatch.setattr(pp, "datetime", Clock)
+    _serve_with(monkeypatch)
+    counted_to: list = []
+    real_frame = player_model.match_frame
+
+    def frame_of(state, *a, **k):
+        counted_to.append(str(k.get("date") if k.get("date") is not None else a[4] if len(a) > 4 else None)[:10])
+        return real_frame(state, *a, **k)
+
+    monkeypatch.setattr(player_model, "match_frame", frame_of)
+    sheet = _sheet((1, "F", True))
+    rates = pp.recent_base_rates(feat)   # the engine's, kept beside the frame
+    for _ in range(2):
+        pp.predict_match_players("Inter", "Milan", sheet, [], pms=feat, base_rates=rates)
+    assert counted_to == ["2026-12-14"]          # the second call is the first one's result
+    Clock.today = real_datetime(2026, 12, 15, 9, 0, tzinfo=pp.UTC)
+    pp.predict_match_players("Inter", "Milan", sheet, [], pms=feat, base_rates=rates)
+    assert counted_to == ["2026-12-14", "2026-12-15"]
 
 
 def test_a_played_match_takes_its_inputs_and_base_rates_from_before_it(monkeypatch):

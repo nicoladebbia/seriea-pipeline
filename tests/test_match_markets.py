@@ -330,6 +330,34 @@ def test_the_per_half_tier_is_a_starters():
         assert row["tier"] == "C" and row["skill"] is None and row["2h_pct"] == 30.0
 
 
+def test_a_per_half_split_is_worth_no_more_than_the_row_it_is_cut_from():
+    """The split took its tier from the per-half gate and the role alone: a
+    match the fit had been trained through showed its 90-minute row at C and
+    its first half at A, 'measured, passed'."""
+    from web.match_markets import _split_row
+    gate = {"shots_o05": {"passed": True, "skill": 0.05}}
+    measured = {"1h": 0.4, "2h": 0.45, "both": 0.18, "timing": "measured"}
+
+    def split(**market):
+        return _split_row(measured, gate, "shots_o05", "starter", market)
+
+    assert split(source="model")["tier"] == "A" and split(source="model")["skill"] == 0.05
+    for source in ("model_after", "position_base"):
+        assert split(source=source)["tier"] == "C" and split(source=source)["skill"] is None
+    # the fit before the one the gate measured, and a man with a thin history (the per-half
+    # backtest scores every starter together): B at best, and no skill of its own
+    for market in ({"source": "model_earlier"}, {"source": "model", "thin": True}):
+        assert split(**market)["tier"] == "B" and split(**market)["skill"] is None
+    # end to end: the row and its split, built from the same market
+    seen = {"home_players": [{**PLAYERS["home_players"][0], "role": "starter"}], "away_players": []}
+    for pl in seen["home_players"]:
+        pl["markets"] = {k: {**m, "source": "model_after", "split": dict(measured)} for k, m in pl["markets"].items()}
+    full = {"starter": {k: {"passed": True, "skill": 0.05} for k in seen["home_players"][0]["markets"]}}
+    halves = {k: {"passed": True, "skill": 0.05} for k in seen["home_players"][0]["markets"]}
+    for row in _build(floors_gate=full, halves_gate=halves, players=seen)["players"]:
+        assert row["tier"] == "C" and (row.get("split") is None or row["split"]["tier"] == "C")
+
+
 def test_a_predicted_starters_blend_does_not_take_the_starters_tier():
     """A predicted starter is priced P(starts) x starter + (1 - P(starts)) x
     substitute. The backtest scores each role at its own minutes and nobody

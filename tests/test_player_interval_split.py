@@ -58,16 +58,19 @@ def test_contribution_pct_sums_to_100_per_side_and_fallback_players_get_none(mon
     assert res["home_players"][2]["markets"]["shots_o05"]["split"] is None
 
 
-def _halves_frame():
+def _halves_frame(long_ago: bool = False):
     """The model's training frame and its out-of-fold expected counts, cut to
     what the per-half scorer reads: two starters, a season to learn the
-    position's rate from and a season to score."""
+    position's rate from and a season to score (``long_ago``: and a match of
+    three seasons earlier)."""
     import pandas as pd
     rows, lam = [], []
-    for season, mids in (("2022-2023", [1, 2]), ("2023-2024", [3, 4])):
+    for season, mids in ((("2019-2020", [0]),) if long_ago else ()) + (("2022-2023", [1, 2]), ("2023-2024", [3, 4])):
         for mid in mids:
             for pid, rate, pos in ((10, 3.0, "F"), (11, 0.3, "D")):
                 rows.append({"match_id": mid, "player_id": pid, "season": season, "is_starter": True,
+                             "date": pd.Timestamp({"2019-2020": "2019-10-01", "2022-2023": "2023-04-01",
+                                                   "2023-2024": "2023-09-01"}[season]) + pd.Timedelta(7 * mid, "D"),
                              "position": pos, "prior_n": 12, "min_prior": 85.0, "start_min_prior": 85.0})
                 lam.append({"lam_total_shots": rate * 85 / 90, "lam_shots_on_target": rate / 3 * 85 / 90})
     return pd.DataFrame(rows), pd.DataFrame(lam)
@@ -97,6 +100,25 @@ def test_the_halves_are_graded_leak_free_and_gated_on_n():
     assert ph["shots_o05:1h"]["brier"] == pytest.approx((2 * (said - 1) ** 2 + 2 * low ** 2) / 4, abs=2e-3)
     assert all(not v["passed"] for v in ph.values())                                 # n=4 is below the 200 gate
     assert res["gate"]["shots_o05"]["passed"] is False
+
+
+def test_the_timing_share_and_the_rate_to_beat_hold_nothing_of_the_season_scored():
+    """With no share handed in, a half's share of the shots is counted on the
+    seasons BEFORE the one scored (it was the whole shot table's, the scored
+    season included), and the position's rate is the year before the season's:
+    a match of long ago is in neither."""
+    import pandas as pd
+    frame, oof = _halves_frame(long_ago=True)
+    shots = pd.DataFrame({
+        # long ago the forward shot in the first half; last season one shot of four came before the break;
+        # in the season scored every shot does
+        "match_id": ["0", "1", "1", "2", "2", "3", "3", "4"], "player_id": [10] * 8,
+        "time": [5, 10, 60, 70, 80, 5, 6, 7], "shot_type": ["miss"] * 8})
+    res = pp.score_halves(frame, oof, ("2023-2024",), shots=shots, min_test_rows=1)
+    assert res["half_shares"]["total_shots"] == pytest.approx(2 / 5)       # 2019-20 and 2022-23, never 2023-24
+    ph = res["per_half"]["shots_o05:1h"]
+    # the forward's first-half rate over the YEAR before the season: one match of two (2019-20 is too old)
+    assert ph["brier_position"] == round(((0.5 - 1) ** 2 * 2 + 0.0 * 2) / 4, 5)
 
 
 def test_a_row_the_model_gave_no_count_for_is_not_scored():

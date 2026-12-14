@@ -367,12 +367,32 @@ def compute_position_base_rates(pms_feat: pd.DataFrame) -> dict[str, dict[str, d
     return rates
 
 
+# The position rate a market is scored against, and that a man the model cannot
+# price is served, is the rate of the LAST YEAR of the record, not of all of it.
+# Rates drift (cards and fouls with the refereeing, shots with the league): on
+# the first run a starter's card market "beat" the rate of every earlier season
+# by 0.030 and the rate of the season before by 0.017. Beating a stale rate is
+# knowing what year it is.
+BASE_RATE_DAYS = 365
+
+
+def recent_base_rates(pms: pd.DataFrame, before=None) -> dict[str, dict[str, dict[str, float]]]:
+    """``compute_position_base_rates`` over the ``BASE_RATE_DAYS`` before
+    ``before`` (with none: up to the newest row of the table)."""
+    dates = pd.to_datetime(pms["date"])
+    end = pd.Timestamp(before) if before is not None else (dates.max() + pd.Timedelta(1, "D") if len(pms) else None)
+    if end is None or end is pd.NaT:
+        return compute_position_base_rates(pms)
+    window = pms[((dates < end) & (dates >= end - pd.Timedelta(BASE_RATE_DAYS, "D"))).to_numpy()]
+    return compute_position_base_rates(window)
+
+
 _AS_OF_CACHE: dict = {}
 _AS_OF_CACHE_MAX = 16
 
 
 def _base_rates_as_of(pms: pd.DataFrame, as_of: pd.Timestamp) -> dict:
-    """The position base rates of the rows dated BEFORE ``as_of``.
+    """The position base rates of the year of rows dated BEFORE ``as_of``.
 
     A played match is graded on the page against its own result: the base
     rates it is handed may not hold that match or anything after it. One build
@@ -382,7 +402,7 @@ def _base_rates_as_of(pms: pd.DataFrame, as_of: pd.Timestamp) -> dict:
     held = _AS_OF_CACHE.get(key)
     if held is not None and held[0]() is pms:
         return held[1]
-    built = (weakref.ref(pms), compute_position_base_rates(pms[pms["date"] < key]))
+    built = (weakref.ref(pms), recent_base_rates(pms, key))
     while len(_AS_OF_CACHE) >= _AS_OF_CACHE_MAX:
         _AS_OF_CACHE.pop(next(iter(_AS_OF_CACHE)))
     _AS_OF_CACHE[key] = built
@@ -673,13 +693,16 @@ def predict_match_players(
         # the caller's base rates are the whole frame's: not for a played match
         base_rates = _base_rates_as_of(pms, as_of)
     elif base_rates is None:
-        base_rates = compute_position_base_rates(pms)
+        base_rates = recent_base_rates(pms)
     model, saw_match = player_model.model_for(as_of)
     source = None
     if model is not None:
         in_use = player_model.load_models()[0]
         source = SOURCE_SAW_MATCH if saw_match else (SOURCE_MODEL if model is in_use else SOURCE_EARLIER_FIT)
-    memo_key = _match_memo_key(home_team, away_team, home_lineup, away_lineup, as_of, date)
+    # the days since a man was last named are counted to the fixture's day: a call that
+    # names none is counted to today, and is not the same call tomorrow
+    day = date if date is not None else (as_of if as_of is not None else datetime.now(UTC).date().isoformat())
+    memo_key = _match_memo_key(home_team, away_team, home_lineup, away_lineup, as_of, day)
     priced_from = (base_rates, model, source, _get_half_shares())
     kept = _match_memo_get(pms, memo_key, priced_from)
     if kept is not None:
@@ -687,8 +710,7 @@ def predict_match_players(
 
     prices: list[dict] = []
     if model is not None:
-        prices = _model_prices(pms, model, source, home_team, away_team, home_lineup, away_lineup,
-                               date if date is not None else as_of, as_of)
+        prices = _model_prices(pms, model, source, home_team, away_team, home_lineup, away_lineup, day, as_of)
 
     def _side(lineup, team, opponent, is_home, first):
         out = []
@@ -824,10 +846,12 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
     of 60 minutes on file before the row): a debutant's number is the model's
     too, and its tier must be the one measured on debutants. Brier against
 
-      * ``brier_base``      the earlier seasons' hit rate in that role, and
+      * ``brier_base``      the hit rate in that role over the year before the
+        season (``recent_base_rates``), and
       * ``brier_position``  the same by position: what a reader who knows only
         "a forward starts" would say. The gate is on this one. Beating the
-        all-positions rate is free (forwards shoot more than centre-backs).
+        all-positions rate is free (forwards shoot more than centre-backs), and
+        so is beating the rate of twenty seasons (rates drift).
 
     A market passes with skill >= ``_FLOOR_SKILL_GATE`` against the position
     rate, a paired z >= ``_FLOOR_Z_GATE`` with the match as the unit, and
@@ -845,7 +869,7 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
         test = frame[season == ts]
         if not len(train) or not len(test):
             continue
-        rates = compute_position_base_rates(train)
+        rates = recent_base_rates(train, test["date"].min())
         # how wide the tail is, from the test seasons already scored (none before the first: a Poisson)
         alphas = dispersions(frame, oof, season < ts)
         used_alpha[ts] = alphas
@@ -927,7 +951,10 @@ def score_halves(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[str
     rows["_minutes"] = _row_minutes(rows, STARTER)
     rows["season"] = rows["season"].astype(str)
     rows = rows.merge(per, on=["match_id", "player_id"], how="left").fillna({"s1": 0, "s2": 0, "o1": 0, "o2": 0})
-    shares = shares if shares is not None else _get_half_shares()
+    given_shares = shares
+    match_season = rows.drop_duplicates("match_id").set_index("match_id")["season"]
+    shot_season = sh["match_id"].map(match_season)
+    used_shares: dict[str, float] = {}
     out: dict = {}
     for mk in _HALVES_MARKETS:
         col, k = TARGETS[mk]["col"], TARGETS[mk]["line"] + 1
@@ -941,13 +968,25 @@ def score_halves(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[str
             if len(test) < min_test_rows or not len(train):
                 continue
             truth = {"1h": test[a1] >= k, "2h": test[a2] >= k, "both": (test[a1] >= 1) & (test[a2] >= 1)}
-            seen = {"1h": train[a1] >= k, "2h": train[a2] >= k, "both": (train[a1] >= 1) & (train[a2] >= 1)}
-            splits = [_interval_split(lam, k, mins, True, shares.get(col, 0.5))
+            # the base rate is the year before the season's (rates drift), the timing share the
+            # shots of the seasons before it: nothing of the season scored is in either
+            start = pd.to_datetime(test["date"]).min()
+            recent = train[(pd.to_datetime(train["date"]) >= start - pd.Timedelta(BASE_RATE_DAYS, "D")).to_numpy()]
+            seen = {"1h": recent[a1] >= k, "2h": recent[a2] >= k, "both": (recent[a1] >= 1) & (recent[a2] >= 1)}
+            if given_shares is not None:
+                share = given_shares.get(col, 0.5)
+            else:
+                earlier = sh[(shot_season < ts).to_numpy()]
+                if col == "shots_on_target":
+                    earlier = earlier[earlier["shot_type"].isin(["goal", "save"])]
+                share = float((earlier["time"] <= 45).mean()) if len(earlier) else 0.5
+            used_shares[col] = share
+            splits = [_interval_split(lam, k, mins, True, share)
                       for lam, mins in zip(test[f"lam_{col}"].astype(float), test["_minutes"].astype(float), strict=True)]
             for h, a in acc.items():
                 if splits[0][h] is None:      # 'both' exists only on the ≥1 lines
                     continue
-                by_pos = seen[h].groupby(train["position"]).mean().to_dict()
+                by_pos = seen[h].groupby(recent["position"]).mean().to_dict()
                 overall = float(seen[h].mean())
                 a["y"].extend(truth[h].astype(float).tolist())
                 a["p"].extend(s[h] for s in splits)
@@ -967,7 +1006,7 @@ def score_halves(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[str
                  "skill": min(out.get(f"{mk}:{h}", {}).get("skill", 0.0) for h in ("1h", "2h"))}
             for mk in _HALVES_MARKETS if f"{mk}:1h" in out}
     return {"generated_at": datetime.now(UTC).isoformat(), "test_seasons": list(test_seasons),
-            "half_shares": {c: round(v, 4) for c, v in shares.items() if c in ("total_shots", "shots_on_target")},
+            "half_shares": {c: round(v, 4) for c, v in used_shares.items()},
             "per_half": out, "gate": gate}
 
 
@@ -1154,7 +1193,7 @@ def player_engine():
     if _PLAYER_ENGINE_CACHE["pms"] is None or _PLAYER_ENGINE_CACHE["mtime"] != mtime:
         pms = load_player_data("serie_a")
         _PLAYER_ENGINE_CACHE["pms"] = pms
-        _PLAYER_ENGINE_CACHE["base_rates"] = compute_position_base_rates(pms)
+        _PLAYER_ENGINE_CACHE["base_rates"] = recent_base_rates(pms)
         _PLAYER_ENGINE_CACHE["mtime"] = mtime
     return _PLAYER_ENGINE_CACHE["pms"], _PLAYER_ENGINE_CACHE["base_rates"]
 
