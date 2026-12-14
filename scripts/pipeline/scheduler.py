@@ -429,6 +429,13 @@ MATCH_CLOCK_STAGES = [
     {"name": "odds_T5m",  "minutes_before":        5, "window": (0, 15),
      "description": "Closing-line bulk (CRITICAL — bypasses soft quota cap)",
      "kind": "odds", "include_extra_markets": False, "critical": True, "priority": 1},
+    # The pick markets' own early look. On the lean profile the T-6h / T-3h odds
+    # stages above are off, so this is the one capture before the commit slot, and
+    # only on a plan whose spare credits afford it for every fixture left this
+    # month (odds_fetcher.lean_pick_plan); on the full profile it buys nothing.
+    {"name": "pick_markets_T3h", "minutes_before": 3*60, "window": (2*60+30, 3*60+30),
+     "description": "T-3h pick markets, when the plan affords an early capture",
+     "kind": "picks"},
 
     # --- Existing match-day stages (unchanged) ---
     {
@@ -490,11 +497,16 @@ def active_match_clock_stages() -> List[Dict]:
     stage added later is off on lean until someone marks it critical. The stages
     that spend nothing (lineups, the T-30 run, settlement, fill checks) always
     run; the T-30 run buys its own prices through odds_fetcher.fetch_commit_odds.
+    The kind=picks stage (the pick markets' early capture) is the lean profile's
+    alone, and only on a plan whose size affords it (odds_fetcher.plan_pick_stages:
+    not the free plan); on full the T-6h / T-3h odds stages are that capture.
     """
     if not _lean_profile():
-        return list(MATCH_CLOCK_STAGES)
+        return [s for s in MATCH_CLOCK_STAGES if s.get("kind") != "picks"]
+    from scripts.data.odds_fetcher import plan_pick_stages
+    early = "early" in plan_pick_stages()
     return [s for s in MATCH_CLOCK_STAGES
-            if s.get("kind") != "odds" or s.get("critical")]
+            if (s.get("kind") == "picks" and early) or (s.get("kind") not in ("odds", "picks")) or s.get("critical")]
 
 
 def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
@@ -583,6 +595,16 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
                      stage["name"], clv.get("captured", 0))
         except Exception as e:  # noqa: BLE001 - CLV bookkeeping must not fail the stage
             log.warning("odds stage %s: closing-line capture failed — %s", stage["name"], e)
+    if is_critical and "serie_a" in landed:
+        # The close of the pick markets, where the plan buys one: a paper row is
+        # measured against the last price on file, which without this is the T-30
+        # price it was recorded at. Never the stage's verdict, and only after the
+        # bet markets' close has landed: that one is what the money path needs.
+        try:
+            from scripts.data.odds_fetcher import fetch_pick_markets
+            fetch_pick_markets(stage="closing")
+        except Exception as e:  # noqa: BLE001
+            log.warning("odds stage %s: closing pick markets fetch failed — %s", stage["name"], e)
     if stage.get("include_extra_markets") and "serie_a" in asked:
         # Pick markets ride the T-6h / T-3h extra-market stages (same pacing
         # priority); the fetcher's own 45-min gate dedups repeats.
@@ -592,6 +614,21 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
         except Exception as e:
             log.warning("odds stage %s: pick markets fetch failed — %s", stage["name"], e)
     return ok_all
+
+
+def _dispatch_pick_stage(stage: Dict, matches: List[Dict]) -> bool:
+    """The early capture of the pick markets for the Serie A fixtures the stage
+    is due for. What is bought is the fetcher's decision (the plan); a failure
+    here is logged and is nobody's blocker."""
+    if not any((m.get("league") or "serie_a") == "serie_a" for m in matches):
+        return True
+    try:
+        from scripts.data.odds_fetcher import fetch_pick_markets
+        fetch_pick_markets(hours_ahead=stage["minutes_before"] / 60 + 0.5, stage="early")
+    except Exception as e:  # noqa: BLE001
+        log.warning("pick stage %s: fetch failed — %s", stage["name"], e)
+        return False
+    return True
 
 
 def run_line_movement(leagues: list = None) -> bool:
@@ -878,6 +915,8 @@ def _dispatch_spending_stages(actions_needed: dict[str, list[dict]], processed: 
             continue
         if kind == "odds":
             ok = _dispatch_odds_stage(stage, matches)
+        elif kind == "picks":
+            ok = _dispatch_pick_stage(stage, matches)
         else:
             continue  # in-code stages handle themselves
         if not ok and stage.get("retry_if_empty"):

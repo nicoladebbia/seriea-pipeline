@@ -326,6 +326,7 @@ class FakeOddsApi:
         self.rejected = 0
         self.context = "setup"
         self.broken: set[str] = set()  # event ids whose per-event request answers HTTP 500
+        self.slow: dict[str, timedelta] = {}  # event ids whose per-event answer takes this long to come back
         self.listing_down = False  # the free /events listing answers HTTP 500
         self.over = {1.5: 1.3, 2.5: 1.95}  # the Over price every book quotes, by line
 
@@ -445,6 +446,7 @@ class FakeOddsApi:
             "x-requests-used": str(self.used),
             "x-requests-last": str(cost),
         }
+        self.clock.now += self.slow.get(event_id, timedelta(0))
         return _Response(status, body, headers)
 
 
@@ -645,6 +647,10 @@ LEAN_STAGES = [
     "fill_verify_close",
 ]
 SPENDING_OFF_ON_LEAN = ["odds_T72h", "odds_T24h", "odds_T6h", "odds_T3h"]
+# The pick markets' early capture: the lean profile's alone, and only from a plan
+# whose size affords it for every fixture of the heaviest month (not the free plan).
+PLAN_SCALED = ["pick_markets_T3h"]
+PAID_PLAN = 20_000  # the next published plan up from the free one; still lean
 
 
 def _stages_fired_over_a_week(kickoff: datetime) -> set[str]:
@@ -669,16 +675,192 @@ def _stages_fired_over_a_week(kickoff: datetime) -> set[str]:
 
 def test_full_still_schedules_every_stage(world, monkeypatch):
     monkeypatch.setattr(of, "ODDS_PROFILE", "full")
-    assert sched.active_match_clock_stages() == sched.MATCH_CLOCK_STAGES
+    # every stage but the lean profile's own early capture: on full the T-6h and
+    # T-3h odds stages buy the pick markets
+    on_full = [s for s in sched.MATCH_CLOCK_STAGES if s["name"] not in PLAN_SCALED]
+    assert sched.active_match_clock_stages() == on_full
     fired = _stages_fired_over_a_week(datetime(2027, 1, 9, 19, 45, tzinfo=UTC))
-    assert fired == set(STAGES), f"never fired on full: {sorted(set(STAGES) - fired)}"
+    assert fired == set(STAGES) - set(PLAN_SCALED), f"never fired on full: {sorted(set(STAGES) - fired)}"
 
 
 def test_lean_keeps_a_spending_stage_only_when_it_is_critical(world):
     assert [s["name"] for s in sched.active_match_clock_stages()] == LEAN_STAGES
-    assert set(LEAN_STAGES) | set(SPENDING_OFF_ON_LEAN) == set(STAGES)
+    assert set(LEAN_STAGES) | set(SPENDING_OFF_ON_LEAN) | set(PLAN_SCALED) == set(STAGES)
     fired = _stages_fired_over_a_week(datetime(2027, 1, 9, 19, 45, tzinfo=UTC))
     assert fired == set(LEAN_STAGES)
+
+
+def test_what_a_plan_buys_of_the_pick_markets_follows_from_its_size(world, monkeypatch):
+    """The plan size is the one setting. The free plan has nothing for a wide
+    capture (its share of the heaviest month is negative): the lean list at the
+    commit slot, while a credit is spare. The next plan up buys every market
+    the pick engine prices, at three captures a fixture, and is still lean."""
+    wide = len(of.WIDE_PICK_MARKETS)
+    assert set(of.WIDE_PICK_MARKETS) == set(of.LEAN_PICK_MARKETS) | set(of.PICK_EVENT_MARKETS)
+    assert of.plan_pick_share(FREE_PLAN) < 0 and of.plan_pick_stages(FREE_PLAN) == ("commit",)
+    assert of.plan_pick_share(PAID_PLAN) >= 3 * wide and of.plan_pick_stages(PAID_PLAN) == of.PICK_STAGES
+    # the steps in between, by the share alone: one wide capture, then two
+    one = next(n for n in range(FREE_PLAN, PAID_PLAN) if of.plan_pick_share(n) >= wide)
+    two = next(n for n in range(one, PAID_PLAN) if of.plan_pick_share(n) >= 2 * wide)
+    assert of.plan_pick_stages(one) == ("commit",) and of.plan_pick_stages(two) == ("commit", "closing")
+    # the heaviest month's whole bill at three wide captures fits a fifth under the plan
+    fixtures = settings.ROUNDS_PER_MONTH_MAX * settings.SERIE_A_MATCHES_PER_ROUND
+    money = fixtures * 2 * settings.lean_capture_cost(1) + 31 * settings.lean_capture_cost(0)
+    assert money + fixtures * 3 * wide <= 0.8 * PAID_PLAN
+
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: 450)
+    monkeypatch.setattr(of, "_month_fixtures_left", lambda league, now: (10, 3))
+    free = of.lean_pick_plan()
+    assert free["markets"] == of.LEAN_PICK_MARKETS and free["captures"] == ("commit",)
+    _use_plan(monkeypatch, PAID_PLAN)
+    assert settings.odds_api_profile(PAID_PLAN) == "lean"
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: 19_000)
+    paid = of.lean_pick_plan()
+    assert paid["markets"] == of.WIDE_PICK_MARKETS and paid["captures"] == of.PICK_STAGES
+    assert [s["name"] for s in sched.active_match_clock_stages() if s.get("kind") == "picks"] == PLAN_SCALED
+    # an allowance that cannot be counted buys nothing, whatever the plan
+    monkeypatch.setattr(of, "_known_remaining", lambda usage: None)
+    assert of.lean_pick_plan()["captures"] == ()
+    with pytest.raises(ValueError):
+        of.fetch_pick_markets(stage="halftime")
+
+
+def _pick_calls(api, markets: tuple) -> list[dict]:
+    """The paid per-event requests for a list of pick markets."""
+    csv = ",".join(markets)
+    return [c for c in api.paid() if c["kind"] == "event" and c["markets"] == csv]
+
+
+def _pick_store() -> dict:
+    return json.loads(of.PICK_MARKETS_FILE.read_text())["events"]
+
+
+def test_a_match_that_has_kicked_off_is_never_bought(world, monkeypatch):
+    """Two kickoffs fifteen minutes apart on the paid plan: the later one's
+    closing capture comes while the earlier match is being played. The first
+    version bought the earlier match again seven minutes in and wrote that
+    in-play price over its close. Every purchase is ahead of its own kickoff,
+    and what the store holds for a started match is the last price before it,
+    with the stage that bought it."""
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    day = date(2027, 1, 9)
+    first = _event("sa-a", SERIE_A_KEY, _rome(day, "20:30"), "Inter", "Milan")
+    second = _event("sa-b", SERIE_A_KEY, _rome(day, "20:45"), "Roma", "Lazio")
+    world.api.events = {SERIE_A_KEY: [first, second]}
+    world.write_fixtures(world.api.events)
+
+    _run_calendar(world, _rome(day, "08:00"), _rome(day, "22:00"), tick_minute=7)
+    kickoff = {"sa-a": first["kickoff"], "sa-b": second["kickoff"]}
+    calls = _pick_calls(world.api, of.WIDE_PICK_MARKETS)
+    assert {c["event"] for c in calls} == set(kickoff)
+    late = [(c["event"], c["context"], c["at"]) for c in calls if c["at"] >= kickoff[c["event"]]]
+    assert late == [], f"bought after its kickoff: {late}"
+    # the later match's close was bought while the earlier one was being played
+    assert any(c["event"] == "sa-b" and c["at"] > first["kickoff"] for c in calls)
+    store = _pick_store()
+    for event_id, kept in store.items():
+        assert kept["stage"] == "closing", (event_id, kept["stage"])
+        taken = datetime.fromisoformat(kept["fetched_at"])
+        assert timedelta(0) < kickoff[event_id] - taken <= timedelta(minutes=settings.LEAN_CLOSING_SLOT_MINUTES)
+
+
+def test_an_answer_that_comes_back_after_the_kickoff_is_not_kept(world, monkeypatch):
+    """A closing request sent seconds before a kickoff and answered after it
+    holds an in-play price. It is paid for and not kept: the store still holds
+    the capture before it, dated when THAT answer came back."""
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    event_id = world.api.events[SERIE_A_KEY][0]["id"]
+    world.seed_usage(remaining=19_000, last_call=kickoff - timedelta(hours=2), month_used=1_000)
+
+    world.clock.now = kickoff - timedelta(minutes=38)
+    world.api.slow[event_id] = timedelta(seconds=4)
+    of.fetch_pick_markets()
+    before = _pick_store()[event_id]
+    assert before["stage"] == "commit"
+    assert datetime.fromisoformat(before["fetched_at"]) == kickoff - timedelta(minutes=38) + timedelta(seconds=4)
+
+    held = _pick_store()
+    assert len(_pick_calls(world.api, of.WIDE_PICK_MARKETS)) == 2  # the slot's two matches
+
+    world.clock.now = kickoff - timedelta(seconds=20)
+    world.api.slow[event_id] = timedelta(seconds=45)
+    of.fetch_pick_markets(stage="closing")
+    # the first was asked and billed; by then the second had kicked off and was not asked
+    assert [c["event"] for c in _pick_calls(world.api, of.WIDE_PICK_MARKETS)[2:]] == [event_id]
+    assert _pick_store() == held
+
+    # once it has kicked off nothing is asked at all
+    world.clock.now = kickoff + timedelta(minutes=5)
+    world.api.slow.clear()
+    of.fetch_pick_markets(stage="closing")
+    of.fetch_pick_markets()
+    assert len(_pick_calls(world.api, of.WIDE_PICK_MARKETS)) == 3
+
+
+def test_the_full_profile_buys_no_capture_of_its_own_at_the_close(world, monkeypatch):
+    """`full` has its own schedule (the T-6h and T-3h stages and every
+    pre-kickoff cycle call the commit capture) and its estimate counts those.
+    The plan-scaled stages are the lean profile's: asked on `full` they make no
+    request."""
+    _use_plan(monkeypatch, 100_000)
+    world.api.allowance = 100_000
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.seed_usage(remaining=90_000, last_call=kickoff - timedelta(hours=2), month_used=1_000)
+    world.clock.now = kickoff - timedelta(minutes=8)
+    of.fetch_pick_markets(stage="closing")
+    world.clock.now = kickoff - timedelta(hours=3)
+    of.fetch_pick_markets(stage="early")
+    assert world.api.calls == []
+    of.fetch_pick_markets()  # its own capture still buys: the slot's two matches and the later one, 6h out
+    assert len(_pick_calls(world.api, of.PICK_EVENT_MARKETS)) == 3
+
+
+def test_the_close_of_the_pick_markets_waits_for_the_money_paths_close(world, monkeypatch):
+    """The closing stage buys the bet markets' close first. When that capture
+    does not land, nothing is spent on the pick markets in that tick."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _bj, _bets, _slot, matches = _committed(world, monkeypatch, kickoff, later=kickoff + timedelta(minutes=100))
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    asked: list[str] = []
+    monkeypatch.setattr(of, "fetch_pick_markets", lambda *a, stage="commit", **k: asked.append(stage) or {})
+    world.clock.now = kickoff - timedelta(minutes=8)
+    events, world.api.events = world.api.events, {}  # the API answers with nothing at T-5
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is False
+    assert asked == []
+    world.api.events = events
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is True
+    assert asked == ["closing"]
+
+
+def test_the_store_keeps_a_played_match_for_a_settlement_and_no_longer(world, monkeypatch):
+    """The store is merge-written by event id. A played match stays while a
+    settlement can still read its last price (`PICK_STORE_KEEP_DAYS`); after
+    that it is dropped at the next write (every capture is in the archive)."""
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    kickoff = datetime(2027, 1, 30, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff, n=1)
+    event_id = world.api.events[SERIE_A_KEY][0]["id"]
+    world.seed_usage(remaining=19_000, last_call=kickoff - timedelta(hours=2), month_used=1_000)
+
+    def played(days_ago: int) -> dict:
+        then = kickoff - timedelta(days=days_ago)
+        return {"home": "Roma", "away": "Lazio", "commence": then.isoformat().replace("+00:00", "Z"),
+                "fetched_at": (then - timedelta(minutes=8)).isoformat(), "bookmakers": []}  # fmt: skip
+
+    of.PICK_MARKETS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    of.PICK_MARKETS_FILE.write_text(json.dumps({"events": {
+        "last-week": played(7), "last-month": played(of.PICK_STORE_KEEP_DAYS + 2), "undated": {"home": "x", "away": "y"},
+    }}))  # fmt: skip
+    world.clock.now = kickoff - timedelta(minutes=38)
+    of.fetch_pick_markets()
+    assert set(_pick_store()) == {event_id, "last-week", "undated"}
 
 
 def test_full_bills_what_it_estimates(world, monkeypatch):
@@ -2089,3 +2271,51 @@ def test_a_job_with_no_key_logs_no_warning_of_its_own(monkeypatch, caplog):
     # the level's number: a colouring formatter an earlier test installed
     # rewrites `levelname` on the shared record ("\x1b[32mINFO\x1b[0m")
     assert len(said) == 1 and said[0].levelno == logging.INFO
+
+
+@pytest.mark.parametrize("tick_minute", [7, 0, 11])
+def test_a_month_on_the_next_plan_up_prices_every_fixture_three_times(world, monkeypatch, tick_minute):
+    """The same six-round month on a 20,000-credit plan (still the lean profile):
+    the money path is the free plan's to the credit, and each fixture's pick
+    markets are bought with the wide list three hours out, at the commit slot
+    and at the close, wherever in the quarter hour the monitor's tick falls.
+    Nothing that is off on lean spends."""
+    _use_plan(monkeypatch, PAID_PLAN)
+    world.api.allowance = PAID_PLAN
+    events, slots = _calendar()
+    world.api.events = events
+    world.write_fixtures(events)
+
+    log = _run_calendar(world, MONTH_START, MONTH_END, tick_minute=tick_minute, wake=None)
+    api = world.api
+    assert api.rejected == 0 and log["fired"] == set(LEAN_STAGES) | set(PLAN_SCALED)
+    for context in OFF_CONTEXTS:
+        assert api.during(context) == [], f"{context} made a request on lean: {api.during(context)[:3]}"
+
+    wide_csv = ",".join(of.WIDE_PICK_MARKETS)
+    picks = [c for c in api.paid() if c["kind"] == "event" and c["markets"] == wide_csv]
+    others = [c for c in api.paid() if c not in picks]
+    assert {(c["kind"], c["markets"]) for c in others} == {("bulk", "h2h,totals"), ("event", "alternate_totals")}
+    # the money path: every slot's commit and closing capture, exactly as on the free plan
+    money_path = sum(settings.lean_capture_cost(len(slot)) for slot in slots.values())
+    assert sum(c["cost"] for c in others if c["context"] == "T-30") == money_path
+    assert sum(c["cost"] for c in others if c["context"] == "closing") == money_path
+
+    # three captures of every fixture, each at its own distance from the kickoff
+    kickoff_of = {e["id"]: k for k, slot in slots.items() for e in slot}
+    assert {c["event"] for c in picks} == set(kickoff_of)
+    by_event: dict[str, list[float]] = {}
+    for call in picks:
+        assert call["cost"] == len(of.WIDE_PICK_MARKETS)
+        by_event.setdefault(call["event"], []).append((kickoff_of[call["event"]] - call["at"]).total_seconds() / 60)
+    for event, minutes in by_event.items():
+        assert min(minutes) > 0, f"{event} was bought after its kickoff: {sorted(minutes)}"
+        early = [m for m in minutes if m > settings.LEAN_COMMIT_SLOT_MINUTES]
+        commit = [m for m in minutes if settings.LEAN_CLOSING_SLOT_MINUTES / 2 < m <= settings.LEAN_COMMIT_SLOT_MINUTES]
+        closing = [m for m in minutes if 0 < m <= settings.LEAN_CLOSING_SLOT_MINUTES / 2]
+        assert len(early) == 1 and 150 <= early[0] <= 210 + settings.MATCH_CLOCK_TICK_MINUTES, (event, minutes)
+        assert len(commit) == 1 and len(closing) == 1, (event, minutes)
+        assert len(minutes) == 3, f"{event} was bought {len(minutes)} times: {sorted(minutes)}"
+    spent_on_picks = sum(c["cost"] for c in picks)
+    print(f"\n20K plan: {api.used} of {api.allowance} credits ({api.used / api.allowance:.0%}), {spent_on_picks} on pick markets")
+    assert api.used <= 0.8 * PAID_PLAN

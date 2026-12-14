@@ -539,8 +539,17 @@ def test_no_second_scanner_prices_player_props(tmp_path, monkeypatch, ledger_in_
     # the match clock buys player prices once, for the pick engine (the odds stages' pick markets)
     from scripts.pipeline import scheduler
 
-    assert {stage.get("kind") for stage in scheduler.MATCH_CLOCK_STAGES} <= {None, "odds"}
+    # (a "picks" stage is an earlier capture of the same per-event prices, through the pick engine's one fetch)
+    assert {stage.get("kind") for stage in scheduler.MATCH_CLOCK_STAGES} <= {None, "odds", "picks"}
     assert not hasattr(scheduler, "_dispatch_player_props_stage")
+    import ast
+    import inspect
+    import textwrap
+
+    stage_code = ast.parse(textwrap.dedent(inspect.getsource(scheduler._dispatch_pick_stage)))
+    imported = {(node.module, alias.name) for node in ast.walk(stage_code) if isinstance(node, ast.ImportFrom)
+                for alias in node.names}  # fmt: skip
+    assert imported == {("scripts.data.odds_fetcher", "fetch_pick_markets")}, "the picks stage buys through one function"
 
 
 def test_the_advisor_combines_only_bets_of_the_engines_own_slip(tmp_path, monkeypatch, ledger_in_tmp):
