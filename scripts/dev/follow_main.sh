@@ -20,6 +20,30 @@ cd "$REPO" 2>/dev/null || {
 }
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+# A failed dependency install leaves this file inside .git (never tracked). The
+# next run installs again even when main did not move: without it the run after
+# a failure finds "up to date" and nothing would ever retry.
+marker="$(git rev-parse --git-path follow-main-install-failed 2>/dev/null || echo .git/follow-main-install-failed)"
+
+install_dependencies() {
+  local uv_bin out code
+  uv_bin="$(command -v uv || echo /opt/homebrew/bin/uv)"
+  if [ ! -x "$uv_bin" ] || [ ! -x .venv/bin/python ]; then
+    echo "$(stamp) dependencies not installed: no uv or no .venv here yet (will try again)"
+    : >"$marker"
+    return 0
+  fi
+  # the exit code is uv's own: a pipe into tail would report tail's
+  if out="$("$uv_bin" pip install --quiet --python .venv/bin/python -e ".[dev,ai]" 2>&1)"; then
+    rm -f "$marker"
+    echo "$(stamp) dependencies installed"
+  else
+    code=$?
+    : >"$marker"
+    echo "$(stamp) dependency install failed (uv exit $code), will try again at the next run: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
+  fi
+}
+
 git fetch --quiet --prune origin 2>/dev/null || {
   echo "$(stamp) fetch failed (offline?)"
   exit 0
@@ -41,6 +65,7 @@ target="$(git rev-parse --verify -q origin/main || true)"
 }
 if [ "$before" = "$target" ]; then
   echo "$(stamp) up to date at ${before:0:7}"
+  [ -e "$marker" ] && install_dependencies
   exit 0
 fi
 if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
@@ -48,12 +73,9 @@ if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
   exit 0
 fi
 echo "$(stamp) main ${before:0:7} -> ${target:0:7}"
-# New dependencies arrive with the code: install them when the list changed.
-if ! git diff --quiet "$before" "$target" -- pyproject.toml 2>/dev/null; then
-  uv_bin="$(command -v uv || echo /opt/homebrew/bin/uv)"
-  if [ -x "$uv_bin" ] && [ -x .venv/bin/python ]; then
-    "$uv_bin" pip install --quiet --python .venv/bin/python -e ".[dev,ai]" 2>&1 | tail -2 ||
-      echo "$(stamp) dependency install failed: run it by hand"
-  fi
+# New dependencies arrive with the code: install them when the list changed,
+# or when the last install did not finish.
+if [ -e "$marker" ] || ! git diff --quiet "$before" "$target" -- pyproject.toml 2>/dev/null; then
+  install_dependencies
 fi
 exit 0

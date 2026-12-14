@@ -30,6 +30,15 @@ die() {
   exit 1
 }
 
+# One word, single-quoted, for a shell on the other side. printf %q is not
+# enough: bash 3.2 (the one macOS ships) leaves a leading = or ~ unescaped, and
+# the mini's zsh expands both ("=ls" became /bin/ls, "~" the mini's home).
+quote() {
+  local q="'" word="$1"
+  word=${word//$q/$q\\$q$q}
+  printf '%s' "$q$word$q"
+}
+
 # One command line on the mini. An SSH command gets a bare PATH, so it goes
 # through the mini's login shell: with a terminal (Claude, a shell) the full
 # interactive profile; without one (status, logs, run) the login profile plus
@@ -40,10 +49,10 @@ on_mini() {
   shift
   body="cd ~/$REPO_ON_MINI && $*"
   if [ -n "$tty" ]; then
-    ssh -t "$HOST" "zsh -lic $(printf '%q' "$body")"
+    ssh -t "$HOST" "zsh -lic $(quote "$body")"
   else
     body="export PATH=\"\$HOME/.local/bin:\$HOME/.local/share/mise/shims:\$PATH\"; $body"
-    ssh "$HOST" "zsh -lc $(printf '%q' "$body")" </dev/null
+    ssh "$HOST" "zsh -lc $(quote "$body")" </dev/null
   fi
 }
 
@@ -60,23 +69,26 @@ cmd_claude() {
   reachable
   # A tmux session keeps Claude running on the mini when this Mac sleeps or
   # the connection drops. It is created once and attached to afterwards.
+  # A tmux target matches by PREFIX unless it starts with "=": without it,
+  # `air` would find and attach `air-shell` the day `air` is gone.
   on_mini -t "
-    if ! tmux has-session -t '$SESSION' 2>/dev/null; then
+    if ! tmux has-session -t '=$SESSION' 2>/dev/null; then
       tmux new-session -d -s '$SESSION' -c \"\$PWD\" \"zsh -lic 'claude; exec zsh -l'\"
     fi
-    exec tmux attach -t '$SESSION'"
+    exec tmux attach -t '=$SESSION'"
 }
 
 cmd_shell() {
   reachable
+  # -s is a name, not a target: -A finds a session by its whole name only.
   on_mini -t "exec tmux new-session -A -s '$SESSION-shell' -c \"\$PWD\""
 }
 
 cmd_run() {
   [ $# -gt 0 ] || die "run what? e.g. mini run git status"
   reachable
-  local line=""
-  for word in "$@"; do line="$line $(printf '%q' "$word")"; done
+  local line="" word
+  for word in "$@"; do line="$line $(quote "$word")"; done
   on_mini "" "$line"
 }
 
@@ -106,31 +118,37 @@ cmd_logs() {
   on_mini "" "tail -n 60 logs/$name.log 2>/dev/null || { echo 'no logs/$name.log; these exist:'; ls logs | head -40; }"
 }
 
+# Never copied, whatever folder it is found in: the keys stay on the machine that bets.
+NO_KEYS=(--exclude '.env*' --exclude '.credentials*')
+
 cmd_data() {
   reachable
   [ -d "$HERE/.git" ] || die "$HERE is not the project's clone"
   echo "Copying the mini's data folder into $HERE/data (one way; nothing on the mini changes)…"
   mkdir -p "$HERE/data"
-  rsync -az --stats --exclude '.*.lock' --exclude '.*.tmp*' \
+  rsync -az --stats "${NO_KEYS[@]}" --exclude '.*.lock' --exclude '.*.tmp*' \
     "$HOST:$REPO_ON_MINI/data/" "$HERE/data/" | tail -4
   echo "Done. This copy is a snapshot: the mini's keeps moving."
+  echo "A file the mini has since deleted stays here; remove $HERE/data first for an exact copy."
 }
 
 cmd_config() {
   reachable
-  local stamp user_dir slug
+  local stamp user_dir air_slug mini_slug mini_home
   stamp="$(date +%Y%m%d-%H%M%S)"
   user_dir="$HOME/.claude"
   mkdir -p "$user_dir" "$HOME/dev"
-  # A file that differs here is kept beside the new one, never lost.
+  # A file that differs here is kept beside the new one, never lost: every copy
+  # below takes these two options.
   local keep=(--backup "--suffix=.before-mini-$stamp")
   echo "Copying the mini's Claude setup (rules, agents, hooks, skills)…"
   rsync -a "${keep[@]}" "$HOST:.claude/CLAUDE.md" "$user_dir/CLAUDE.md"
   for dir in agents hooks output-styles; do
-    ssh "$HOST" "test -d .claude/$dir" && rsync -a "${keep[@]}" "$HOST:.claude/$dir/" "$user_dir/$dir/"
+    ssh "$HOST" "test -d .claude/$dir" && rsync -a "${keep[@]}" "${NO_KEYS[@]}" "$HOST:.claude/$dir/" "$user_dir/$dir/"
   done
   # skills on the mini are partly links into other folders: copy what they point at
-  ssh "$HOST" "test -d .claude/skills" && rsync -aL --exclude .trash --exclude synced "$HOST:.claude/skills/" "$user_dir/skills/"
+  ssh "$HOST" "test -d .claude/skills" &&
+    rsync -aL "${keep[@]}" "${NO_KEYS[@]}" --exclude .trash --exclude synced "$HOST:.claude/skills/" "$user_dir/skills/"
   for file in settings.json keybindings.json statusline.sh; do
     ssh "$HOST" "test -f .claude/$file" && rsync -a "${keep[@]}" "$HOST:.claude/$file" "$user_dir/$file"
   done
@@ -138,11 +156,16 @@ cmd_config() {
   for file in CLAUDE.md PROJECTS.md; do
     ssh "$HOST" "test -f dev/$file" && rsync -a "${keep[@]}" "$HOST:dev/$file" "$HOME/dev/$file"
   done
-  # the project's notes: same user and same path on both Macs = same folder name
-  slug="$(printf '%s' "$HERE" | sed 's/[^A-Za-z0-9]/-/g')"
-  if ssh "$HOST" "test -d .claude/projects/$slug/memory"; then
-    mkdir -p "$user_dir/projects/$slug/memory"
-    rsync -au "$HOST:.claude/projects/$slug/memory/" "$user_dir/projects/$slug/memory/"
+  # The project's notes. A project's folder under ~/.claude/projects is its path
+  # with every character that is not a letter or a digit turned into a dash, so
+  # each Mac's own folder is named from its OWN path: the two accounts need not
+  # share a name.
+  mini_home="$(ssh "$HOST" 'printf %s "$HOME"')"
+  mini_slug="$(printf '%s/%s' "$mini_home" "$REPO_ON_MINI" | sed 's/[^A-Za-z0-9]/-/g')"
+  air_slug="$(printf '%s' "$HERE" | sed 's/[^A-Za-z0-9]/-/g')"
+  if ssh "$HOST" "test -d .claude/projects/$mini_slug/memory"; then
+    mkdir -p "$user_dir/projects/$air_slug/memory"
+    rsync -au "${keep[@]}" "${NO_KEYS[@]}" "$HOST:.claude/projects/$mini_slug/memory/" "$user_dir/projects/$air_slug/memory/"
   fi
   echo "Done. Logins, chat history and plugins are per Mac and were not copied."
 }

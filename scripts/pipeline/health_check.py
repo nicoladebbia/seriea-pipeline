@@ -1497,6 +1497,7 @@ def check_remote_control(now: datetime | None = None, state_path: Path | None = 
     if not held:
         return {"status": "OK", "detail": "the keeper has not run on this machine", "state": None}
     state, detail = str(held.get("state")), str(held.get("detail") or "")
+    look = remote_control.look_hint()  # the keeper's own tmux server, not the default one
     try:
         checked = datetime.fromisoformat(str(held.get("checked_at")))
         if checked.tzinfo is None:
@@ -1509,10 +1510,12 @@ def check_remote_control(now: datetime | None = None, state_path: Path | None = 
         return {"status": "WARNING", "state": state,
                 "detail": f"the keeper last looked {ago} ago (it runs every five minutes); the session was "
                           f"'{state}' then. `python scripts/utils/install_launchd.py --status` says whether the "
-                          "job is loaded"}
+                          f"job is loaded. {look}"}
     if state in (remote_control.UP, remote_control.STARTED, remote_control.OFF):
         return {"status": "OK", "detail": detail, "state": state}
-    return {"status": "WARNING", "detail": detail, "state": state}
+    if state == remote_control.NO_TMUX or look in detail:  # nothing to attach to without tmux
+        return {"status": "WARNING", "detail": detail, "state": state}
+    return {"status": "WARNING", "detail": f"{detail}. {look}", "state": state}
 
 
 def check_code_sync(now: datetime | None = None, state_path: Path | None = None,

@@ -9,20 +9,32 @@ It is a foreground program with a terminal, so it lives in a tmux session
 (``SESSION``), and a tmux session does not survive a reboot or a crash of the
 program inside it. This job (``com.seriea-pipeline.remote-control``, every five
 minutes and at load) asks tmux whether the session is there and starts it when
-it is not. Nothing else: it never ends a session and never touches one a person
-started.
+it is not. It never ends a live session and never touches one a person started.
 
+* The session lives on a tmux server of its own (``tmux -L SOCKET``), never on
+  the user's default one. The cleaned environment below is only the tmux
+  CLIENT's: the program a new session runs gets the SERVER's environment, and
+  on this machine a default server is nearly always running with whatever it
+  was started with. On its own socket the keeper starts the server itself,
+  from the cleaned environment, and shares no session name with anybody. To
+  look at the session: ``tmux -L seriea-rc attach -t claude-rc``.
 * The session is started with an environment of its own, not launchd's: the
   job's ``PYTHONPATH`` is the production checkout, and a Claude session that
   inherited it would import production's modules from every worktree it works
   in. The command runs in the user's login shell, so the tools a session needs
   (git, gh, uv, node) are on its PATH as they are at the keyboard.
+* A session that exists is not necessarily running: when the program inside it
+  has ended and tmux keeps the pane (``remain-on-exit``), every pane is dead.
+  That session is the keeper's own, so it is ended and started again in the same
+  cycle, counted as a start like any other.
 * A session that has to be started again and again is not up: three starts in
   a row (``FAILING_STARTS``) is ``failing``, and ``health_check.check_remote_control``
   says so with the usual cause (Claude is signed out on this machine: sign in
   once at its keyboard, or over SSH after ``security unlock-keychain``).
 * ``REMOTE_CONTROL=off`` in ``.env`` turns the keeper off (it then starts
   nothing and says so). A session already running is left alone.
+* An earlier version kept the session on the default server. Such a session is
+  not seen any more: end it once with ``tmux kill-session -t =claude-rc``.
 
 What a cycle found is ``data/monitoring/remote_control.json``.
 
@@ -55,6 +67,8 @@ STATE_PATH = DATA_DIR / "monitoring" / "remote_control.json"
 JOB = "remote-control"
 #: The tmux session the program lives in, and the name the session list shows.
 SESSION = "claude-rc"
+#: The keeper's own tmux server (``tmux -L``): every tmux call goes to this socket.
+SOCKET = "seriea-rc"
 NAME = "SerieAI (Mac mini)"
 #: This many cycles in a row that each had to start the session: it does not stay up.
 FAILING_STARTS = 3
@@ -89,12 +103,31 @@ def session_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def start_command(tmux: str, repo: Path = REPO_ROOT) -> list[str]:
+def tmux_call(tmux: str, *args: str) -> list[str]:
+    """A tmux command line on the keeper's own server."""
+    return [tmux, "-L", SOCKET, *args]
+
+
+def look_command(tmux: str = "tmux") -> str:
+    """What a person types to look at the session (the server holds no other)."""
+    return f"{tmux} -L {SOCKET} attach -t {SESSION}"
+
+
+def look_hint() -> str:
+    """The sentence the keeper's and the health check's words end on."""
+    return f"To look at the session: `{look_command()}`"
+
+
+def start_command(tmux: str, repo: Path = REPO_ROOT, command: str | None = None) -> list[str]:
     """The tmux call that starts the session: detached, in the project's
     folder, the program run by the user's login shell (interactive, so the
-    profile that puts claude on the PATH is read; tmux is its terminal)."""
-    program = f"exec claude remote-control --name {shlex.quote(NAME)} --spawn same-dir"
-    return [tmux, "new-session", "-d", "-s", SESSION, "-c", str(repo), f"zsh -lic {shlex.quote(program)}"]
+    profile that puts claude on the PATH is read; tmux is its terminal).
+    ``command`` is the shell command the session runs: Remote Control itself
+    unless a test puts a stand-in there."""
+    if command is None:
+        program = f"exec claude remote-control --name {shlex.quote(NAME)} --spawn same-dir"
+        command = f"zsh -lic {shlex.quote(program)}"
+    return tmux_call(tmux, "new-session", "-d", "-s", SESSION, "-c", str(repo), command)
 
 
 def read_state(path: Path | None = None) -> dict[str, Any] | None:
@@ -140,17 +173,33 @@ def run_cycle(
     if not tmux:
         return put(NO_TMUX, "tmux is not installed on this machine (brew install tmux)")
 
+    env = session_env()
+
+    def ask(*args: str) -> subprocess.CompletedProcess[str]:
+        return run(tmux_call(tmux, *args), capture_output=True, text=True, timeout=TMUX_TIMEOUT_S, env=env)
+
+    exact = f"={SESSION}"  # "=" makes tmux match the whole name, not a prefix
     try:
-        there = run([tmux, "has-session", "-t", f"={SESSION}"], capture_output=True, text=True,
-                    timeout=TMUX_TIMEOUT_S, env=session_env())  # fmt: skip
+        there = ask("has-session", "-t", exact)
+        ended = ""
+        if there.returncode == 0:
+            panes = ask("list-panes", "-t", f"{exact}:", "-F", "#{pane_dead}")
+            if panes.returncode == 0 and "0" in panes.stdout.split():
+                in_a_row = 0
+                return put(UP, "the session is up")
+            if panes.returncode == 0:
+                # tmux keeps the pane of a program that ended (remain-on-exit): it is the
+                # keeper's own session, and nothing in it is running.
+                gone = ask("kill-session", "-t", exact)
+                if gone.returncode != 0:
+                    detail = (gone.stderr or gone.stdout or "").strip()[:200]
+                    return put(ERROR, f"the session's program has ended and tmux would not end the session: {detail}")
+                ended = "its program had ended (a dead pane): the session was ended and "
     except (OSError, subprocess.SubprocessError) as exc:
         return put(ERROR, f"tmux could not be asked: {type(exc).__name__}: {exc}")
-    if there.returncode == 0:
-        in_a_row = 0
-        return put(UP, "the session is up")
 
     try:
-        made = run(start_command(tmux), capture_output=True, text=True, timeout=TMUX_TIMEOUT_S, env=session_env())
+        made = run(start_command(tmux), capture_output=True, text=True, timeout=TMUX_TIMEOUT_S, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return put(ERROR, f"the session could not be started: {type(exc).__name__}: {exc}")
     if made.returncode != 0:
@@ -163,9 +212,11 @@ def run_cycle(
             FAILING,
             f"the session does not stay up: started {in_a_row} cycles in a row. The usual cause is that Claude is "
             "signed out on this machine: run `claude` once at its keyboard (over SSH, after "
-            "`security unlock-keychain ~/Library/Keychains/login.keychain-db`)",
+            f"`security unlock-keychain ~/Library/Keychains/login.keychain-db`). {look_hint()}",
         )
     log.info("the Remote Control session was not there: started")
+    if ended:
+        return put(STARTED, f"the session was there but {ended}started again")
     return put(STARTED, "the session was not there and was started")
 
 
