@@ -44,6 +44,7 @@ _PLAYER_MARKET_IT = {
     "fouled_o05": ("Falli subiti giocatore", "Over 0.5"),
     "goalscorer": ("Giocatore marcatore", "Sì"),
     "assists": ("Assist giocatore", "Sì"),
+    "carded": ("Giocatore ammonito o espulso", "Sì"),
 }
 
 def _pct(p: Any) -> float | None:
@@ -122,49 +123,67 @@ def _one_x_two_tier(pred: dict, release_gate: dict | None) -> tuple[str, float |
 
 
 def _player_tier(key: str, market: dict, role: str | None, floors_gate: dict | None) -> tuple[str, float | None]:
-    """(tier, measured skill) of one player row, from the floor engine's own
-    walk-forward backtest (data/models/player_floors/backtest.json, written by
-    player_predictions.validate, read at request time):
+    """(tier, measured skill) of one player row, from the player model's own
+    walk-forward (``floors_gate``: what ``player_predictions.floors_gates``
+    hands over, the gate of the fit in use, read at request time):
 
       A  the market passed its gate in this role (skill against the base rate of
-         the player's position, on held-out seasons)
-      B  measured in this role and short of the gate
-      C  the row is the position's base rate (a player with no rate of his own),
-         or nothing was measured: no file, or the market is not in it
+         the man's position, on held-out seasons), among men with a history
+         like his: a man with a thin record is read from the gate of thin records
+      B  measured in this role and short of the gate; or the number is of the
+         fit before the one the gate measured (a match already played)
+      C  the row is the position's base rate (no model, or a man with no line on
+         file), the model had seen the match it is asked about, or nothing was
+         measured: no gate of this fit, or the market is not in it
 
     Until 2026-12-05 every floor row was tier A by a constant, on a validation
     run in June against a player table that no longer exists."""
-    if market.get("source") == "position_base":
+    source = market.get("source")
+    if source in ("position_base", "model_after"):
         return TIER_C, None
+    table = ((floors_gate or {}).get("thin") if market.get("thin") else floors_gate) or {}
     if role == "mixed":
         # A predicted starter's price is a blend of the two roles by his start
-        # probability. Each role was scored at its own minutes; the blend was
+        # probability. Each role was scored with its own model; the blend was
         # not, so it is B at best and carries no skill of its own. (It took the
         # starter's tier A and skill, with a substitute leg that had failed.)
-        legs = [((floors_gate or {}).get(r) or {}).get(key) for r in ("starter", "sub")]
+        legs = [(table.get(r) or {}).get(key) for r in ("starter", "sub")]
         return (TIER_B if all(isinstance(g, dict) for g in legs) else TIER_C), None
-    g = ((floors_gate or {}).get(role or "starter") or {}).get(key)
+    g = (table.get(role or "starter") or {}).get(key)
     if not isinstance(g, dict):
         return TIER_C, None
+    if source == "model_earlier":
+        return TIER_B, None
     return (TIER_A if g.get("passed") else TIER_B), g.get("skill")
 
 
-def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None = None) -> dict | None:
+def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None = None,
+               market: dict | None = None) -> dict | None:
     """Per-half probabilities with their own tier: A only where the per-half
     backtest (data/models/player_floors/halves_backtest.json) passed for this
     market; a flat timing share is tier C by construction (declared, not measured).
 
-    That backtest is of STARTERS (validate_halves scores a starter's 45/rest
+    That backtest is of STARTERS (score_halves scores a starter's 45/rest
     split). A substitute's split is the second half alone and a predicted
-    starter's is a blend of the two: neither was scored, both are C."""
+    starter's is a blend of the two: neither was scored, both are C.
+
+    A split is cut from the row's own number (``market``), so it cannot be
+    worth more than the row: C when the row is the position's base rate or the
+    model had seen the match, B at best (no skill of its own) when the number
+    is of the fit before the one the gate measured, or the man has a thin
+    history (the per-half backtest scores all starters together)."""
     if not split:
         return None
     g = (halves_gate or {}).get(key)
-    measured = isinstance(g, dict) and split.get("timing") != "flat" and (role or "starter") == "starter"
-    tier = ("A" if g.get("passed") else "B") if measured else "C"
+    source, thin = (market or {}).get("source"), bool((market or {}).get("thin"))
+    measured = (isinstance(g, dict) and split.get("timing") != "flat" and (role or "starter") == "starter"
+                and source not in ("position_base", "model_after"))
+    lesser = source == "model_earlier" or thin
+    tier = ("A" if g.get("passed") and not lesser else "B") if measured else "C"  # type: ignore[union-attr]
     return {"1h_pct": _pct(split["1h"]), "2h_pct": _pct(split["2h"]),
             "both_pct": _pct(split["both"]) if split.get("both") is not None else None,
-            "timing": split.get("timing"), "tier": tier, "skill": g.get("skill") if measured else None}  # type: ignore[union-attr]
+            "timing": split.get("timing"), "tier": tier,
+            "skill": g.get("skill") if measured and not lesser else None}  # type: ignore[union-attr]
 
 
 def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | None,
@@ -315,12 +334,13 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                     "start_prob": pl.get("start_prob"),   # calibrated P(starts) used by the price
                     "role": pl.get("role"),               # starter | sub | mixed: what the price is given
                     "probability_pct": _pct(m["prob"]), "tier": tier, "skill": skill, "source": "player_floors",
-                    "basis": m.get("source"),             # player (his own rate) | position_base
+                    "basis": m.get("source"),             # model | model_earlier | model_after | position_base
+                    "thin_history": bool(m.get("thin")),  # scored among men with a short record
                     "interval": "90'",
                     # E3 (2026-09-05): share of the side's expected count for this stat,
                     # and the per-half split (None on the position-base fallback)
                     "contribution_pct": m.get("contribution_pct"),
-                    "split": _split_row(m.get("split"), halves_gate, key, pl.get("role")),
+                    "split": _split_row(m.get("split"), halves_gate, key, pl.get("role"), m),
                 })
     if players is None:
         missing.append("player floors (no lineup or engine)" if (league or pred.get("league", "serie_a")) == "serie_a"
@@ -406,9 +426,9 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     except Exception as e:  # noqa: BLE001 - a family of rows must not 404 the page
         import logging
         logging.getLogger(__name__).warning("count_totals rows unavailable for %s: %s", match_key, e)
-    floors_dir = Path(DATA_DIR) / "models" / "player_floors"
-    halves_gate = (load_json(floors_dir / "halves_backtest.json", {}) or {}).get("gate") or {}
-    floors_gate = (load_json(floors_dir / "backtest.json", {}) or {}).get("gate") or {}
+    # the gates of the player model IN USE (none when the files are of another fit)
+    from scripts.betting.player_predictions import floors_gates
+    floors_gate, halves_gate = floors_gates()
     # the 1X2 model's release record (retrain_no_odds_catboost.evaluate_gate)
     one_x_two_gate = (load_json(Path(DATA_DIR) / "models" / "universal" / "catboost_no_odds_metadata.json", {})
                       or {}).get("release_gate") or {}
