@@ -786,14 +786,56 @@ def _no_real_notifications(monkeypatch):
     test runs)."""
     from scripts.pipeline import notify as _n
 
-    originals = (_n._notify_telegram, _n._notify_macos)
+    class _Transports(tuple):
+        """(telegram, macos), as a test of the transports unpacks it; ``call``
+        is the Bot API request behind a picture and an edit of a card."""
+
+        call = None
+
+    originals = _Transports((_n._notify_telegram, _n._notify_macos))
+    originals.call = _n._telegram_call
 
     def _trip(*a, **k):
         raise AssertionError("test reached a real notification transport")
 
     monkeypatch.setattr(_n, "_notify_telegram", _trip)
     monkeypatch.setattr(_n, "_notify_macos", _trip)
+    monkeypatch.setattr(_n, "_telegram_call", _trip)
     yield originals  # a test of the transports themselves requests this fixture
+
+
+@pytest.fixture(autouse=True)
+def _live_cards_isolated(tmp_path, monkeypatch):
+    """The live cards keep what they sent under data/pipeline, crests under
+    data/external/espn and the league's player pictures under data/external/lega,
+    and fetch the last two from the network. A test that drives the live
+    monitor writes all of it in tmp, asks no site, and gets its cards as text:
+    drawing a picture (0.6 s) is for the tests of the pictures, which take the
+    real functions from what this fixture yields."""
+    import types as _types
+
+    from scraper import lega_seriea as _lega
+    from scripts.data import live_cards as _cards
+
+    monkeypatch.setattr(_cards, "SENT_STATE_FILE", tmp_path / "live_cards" / "live_cards_sent.json")
+    monkeypatch.setattr(_cards, "CREST_DIR", tmp_path / "live_cards" / "crests")
+    monkeypatch.setattr(_cards, "_crest_failed", {})  # what one test could not fetch is not the next one's
+    monkeypatch.setattr(_lega, "SOURCE_FILE", tmp_path / "lega" / "source.json")
+    monkeypatch.setattr(_lega, "LINEUP_DIR", tmp_path / "lega" / "lineups")
+    monkeypatch.setattr(_lega, "IMAGE_DIR", tmp_path / "lega" / "player_images")
+    monkeypatch.setattr(_lega, "IMAGE_INDEX", tmp_path / "lega" / "player_images.json")
+    monkeypatch.setenv(_lega.SWITCH_ENV, "off")
+    real = _types.SimpleNamespace(render=_cards._render, fetch_crest=_cards.fetch_crest, club_art=_cards._club_art)
+    monkeypatch.setattr(_cards, "_render", lambda card: None)
+    monkeypatch.setattr(_cards, "fetch_crest", lambda url, budget_s=0.0: None)
+    # the dashboard's reader of the club calendars reads the repo's data folder
+    monkeypatch.setattr(
+        _cards,
+        "_club_art",
+        lambda name, team: {"id": str(team.get("id") or ""), "crest": str(team.get("logo") or ""),
+                            "color": str(team.get("color") or "")},
+    )
+    yield real
 
 
 @pytest.fixture(autouse=True)
