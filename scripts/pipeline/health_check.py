@@ -1475,6 +1475,44 @@ def check_services_run_the_code_on_disk(now: float | None = None) -> Dict:
 CODE_SYNC_HELD_MAX_H = 3.0         # a session's work in hand is hours; longer and a push is simply not arriving
 CODE_SYNC_FETCH_MAX_H = 6.0        # one failed fetch is a network blip; six hours of them is a login or a remote
 CODE_SYNC_SILENT_MAX_MIN = 30      # the job starts every five minutes
+REMOTE_CONTROL_SILENT_MAX_MIN = 30  # so does the Remote Control keeper
+
+
+def check_remote_control(now: datetime | None = None, state_path: Path | None = None) -> Dict:
+    """Is the Claude session a person drives from another place still there?
+
+    ``scripts.pipeline.remote_control`` (launchd job ``remote-control``, every
+    five minutes) keeps a ``claude remote-control`` session of this project up
+    in tmux and starts it again after a reboot. With the owner an ocean away
+    that session is how the code on this machine is worked on, and nothing
+    else says when it is gone: a session that has to be started again cycle
+    after cycle (Claude signed out), no tmux, or a keeper that has stopped
+    running. A machine where the keeper never ran (the job is not installed:
+    `check_launchd_plists` says that) and one where it is switched off are OK.
+    """
+    from scripts.pipeline import remote_control
+
+    now = now or datetime.now(UTC)
+    held = remote_control.read_state(state_path)
+    if not held:
+        return {"status": "OK", "detail": "the keeper has not run on this machine", "state": None}
+    state, detail = str(held.get("state")), str(held.get("detail") or "")
+    try:
+        checked = datetime.fromisoformat(str(held.get("checked_at")))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=UTC)
+        silent_min = (now - checked).total_seconds() / 60
+    except ValueError:
+        silent_min = None
+    if silent_min is None or silent_min > REMOTE_CONTROL_SILENT_MAX_MIN:
+        ago = "an unreadable time" if silent_min is None else f"{silent_min:.0f} min"
+        return {"status": "WARNING", "state": state,
+                "detail": f"the keeper last looked {ago} ago (it runs every five minutes); the session was "
+                          f"'{state}' then. `python scripts/utils/install_launchd.py --status` says whether the "
+                          "job is loaded"}
+    if state in (remote_control.UP, remote_control.STARTED, remote_control.OFF):
+        return {"status": "OK", "detail": detail, "state": state}
+    return {"status": "WARNING", "detail": detail, "state": state}
 
 
 def check_code_sync(now: datetime | None = None, state_path: Path | None = None,
@@ -3344,6 +3382,7 @@ def run_health_check() -> Dict:
         "live_engine": check_live_engine(),
         "services_code": check_services_run_the_code_on_disk(),
         "code_sync": check_code_sync(),
+        "remote_control": check_remote_control(),
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
@@ -3461,6 +3500,9 @@ def run_health_check() -> Dict:
     services = result.get("services_code", {})
     if services.get("status") == "WARNING":
         issues.append(("WARNING", f"Always-on processes: {services.get('detail')}"))
+    remote = result.get("remote_control", {})
+    if remote.get("status") == "WARNING":
+        issues.append(("WARNING", f"Remote Control session: {remote.get('detail')}"))
     sync = result.get("code_sync", {})
     if sync.get("status") == "WARNING":
         for problem in sync.get("problems") or [sync.get("detail")]:

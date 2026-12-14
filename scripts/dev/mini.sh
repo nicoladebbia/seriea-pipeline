@@ -86,18 +86,13 @@ cmd_status() {
     echo "== code on the mini"
     git status -sb | head -5
     git log -1 --format="%h %s (%cr)"
-    echo "== code sync"
-    if [ -f data/pipeline/code_sync_state.json ]; then
-      .venv/bin/python -c "
-import json
-s = json.load(open(\"data/pipeline/code_sync_state.json\"))
-for k in (\"status\", \"checked_at\", \"live_sha\", \"origin_sha\", \"reason\", \"failed_sha\"):
-    if s.get(k) is not None:
-        print(f\"  {k}: {s[k]}\")
-"
-    else
-      echo "  no state file yet"
-    fi
+    echo "== code sync (a push goes live here once its tests pass)"
+    .venv/bin/python -c "
+from scripts.pipeline.health_check import check_code_sync, check_remote_control
+for name, check in ((\"code sync\", check_code_sync), (\"remote session\", check_remote_control)):
+    found = check()
+    print(\"  \" + name + \": \" + str(found[\"status\"]) + \": \" + str(found[\"detail\"]))
+" 2>/dev/null || echo "  could not be asked (is the code on the mini older than this helper?)"
     echo "== jobs with a failed last run"
     launchctl list | awk "/com.seriea-pipeline/ && \$2 != 0 && \$2 != \"-\" {print \"  \" \$3 \" exit \" \$2}"
     echo "== always-on services"

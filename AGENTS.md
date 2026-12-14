@@ -103,7 +103,7 @@ python3 -m scripts.betting.market_promotion           # gate state from the jour
 python3 -m scripts.betting.market_promotion --null-sim   # the bar's behaviour on a zero-edge market (§3)
 ```
 
-Entry points are 16 launchd jobs, vendored as templates in `config/launchd/` and installed
+Entry points are 17 launchd jobs, vendored as templates in `config/launchd/` and installed
 into `~/Library/LaunchAgents/` by `python -m scripts.utils.install_launchd`
 (morning, evening, pre-kickoff-monitor, settlement, matchweek-retrain, health-monitor,
 telegram-bot, web-dashboard, live-loop, odds-line-movement,

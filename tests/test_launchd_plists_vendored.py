@@ -39,6 +39,7 @@ EXPECTED_JOBS = {
     "morning",
     "odds-line-movement",
     "pre-kickoff-monitor",
+    "remote-control",
     "settlement",
     "state-backup",
     "telegram-bot",
@@ -48,7 +49,7 @@ EXPECTED_JOBS = {
 }
 SERVICES = {"live-loop", "telegram-bot", "web-dashboard"}
 #: Short-interval pollers that decide from state what is due (installer docstring, rule 2).
-CHEAP_POLLERS = {"health-monitor", "pre-kickoff-monitor", "settlement"}
+CHEAP_POLLERS = {"health-monitor", "pre-kickoff-monitor", "remote-control", "settlement"}
 
 
 def _templates() -> dict[str, dict]:
