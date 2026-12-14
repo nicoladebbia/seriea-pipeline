@@ -101,7 +101,7 @@ file today is in the generated audit.
 1. [Data flow](#data-flow)
 2. [Ground truth: matches.parquet](#1-ground-truth--matchesparquet)
 3. [Features: features_serie_a.parquet](#2-features--features_serie_aparquet)
-4. [Other sources: weather, Transfermarkt, injuries, prices](#3-other-sources)
+4. [Other sources: weather, Transfermarkt, injuries, the press, pictures for the live cards, prices](#3-other-sources)
 5. [Canonical id to ESPN event id: match_id_mapping.parquet](#4-cross-source-mapping--match_id_mappingparquet)
 6. [What refreshes what](#5-what-refreshes-what)
 7. [Column glossary: what each feature family means](#6-column-glossary--what-each-feature-family-means)
@@ -417,6 +417,58 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
   distance from the kickoff, with the press's own eleven on the same club-matches). **Nothing served reads a desk**: it
   becomes a model input through `ClubHistory.rows` and a walk-forward of its own, once its readings span enough
   played club-matches to fit on.
+
+### `data/external/lega/` and `data/external/espn/crests/` (pictures for the live Telegram cards)
+
+Decoration only: no number on any page or card is read from here, and nothing here is a model input.
+
+- **Source:** Lega Serie A's own site (`scraper/lega_seriea.py`, no key): a transparent cut-out of every squad player
+  in his club's shirt, in a celebration pose (`_celeb`) and two plainer ones (`_middle`, `_left`). The live goal card
+  shows the scorer's. The site's terms discourage automated collection, so the client is a light one: the season is
+  read from the league's competition page (never typed), the season's fixture list is asked at most once a day, a
+  match's line-up once, a picture once.
+- **`source.json`:** the season (`id`, `title`, `asked_at`), the fixture list (`rows`: the league's match id, the two
+  clubs, the day), `parked_until` after a refusal (401 / 403 / 429 parks the whole source six hours) and the last
+  twenty `attempts` (`at`, `what`, `outcome`).
+- **`lineups/<matchId>.json`:** one match's line-up cut to what the join needs: per side, each player's id, shirt
+  number, name and picture addresses. Asked at the match's first sight by the live loop; a sheet with players on both
+  sides is never asked for again, an empty one three times at most.
+- **`player_images/<playerId>_<pose>.webp`** and **`player_images.json`** (the index: file, pose, the names it was
+  matched under, when; `missing` + `asked_at` for a man with no picture, asked again after 30 days). A picture is
+  downloaded when its man scores and kept. An id from the league's answer is kept only when it is letters, digits, "-"
+  and "_": it names these files.
+- **Join to the record:** none stored. At a goal the scorer is found in the match's line-up by his side and the shirt
+  number of ESPN's team sheet, confirmed by a word of his name; two men who fit, or none, is no picture (the card goes
+  out with the crests alone). Never another man's picture.
+- **`data/external/espn/crests/<espnTeamId>.png`:** each club's crest from ESPN's image host, fetched once
+  (`scripts/data/live_cards.py::crest_bytes`; the address is the one `web/crests.py` reads from the club calendars,
+  else the live feed's own header).
+- **Switch:** `GOAL_CARD_PLAYER_PHOTOS=off` in the environment asks the league's site nothing; the cards go out
+  without the cut-out.
+
+### `data/pipeline/live_cards_sent.json` (what the live loop sent to Telegram)
+
+`scripts/data/live_cards.py`. Keyed by `<home> vs <away>|<day>` (a fixture is its clubs and its day). Per match:
+`events` (each goal, red card and commentary notice under the feed's own id: `sent`, `seen_at`, and for a sent card
+its `message_id`, `transport` photo / text and `delivered` (the chat took it; the Mac's banner is not counted); a goal or a red card also holds `alias`, the same event
+by kind, minute with added time and man, for a feed that gives it a new id; a goal holds the scorer, the clock and the
+score it was announced at, and `cancelled` / `cancelled_by` / `correction` once it was ruled out, with
+`cancelled_on_a_reading` when no line of the feed named it, `missing_since` while it is gone from the feed's list,
+`back_since` while a goal struck on a reading is listed and counted again, and `stands_again` / `stands_card` once it
+has been for as long as it took to strike it), `latches` (`half_time`, `half_time_card`, `full_time`), `clock_high` and
+`feed_high` (the latest match clock read and, within that minute, the highest commentary line: a look behind either
+is an older copy of the feed and nothing is read off it) and `board_agreed` (the ruling after which the scoreboard
+has shown the corrected score, and is believed again). A goal the matchday file already held when this file first saw
+the match is written down unsent. Written right after each send, before the next card is built, under a lock
+(`data/pipeline/.live_cards.lock`: the dashboard's "poll now" runs the same poll in another process; a caller that is
+not given the turn in four seconds writes nothing and leaves its look to the next); matches older
+than four days are dropped at the next write; a file that cannot be read is set aside as
+`live_cards_sent.unreadable.json` (the first one is kept) and a new one started. The matchday file
+(`data/live/<day>.json`) gained fields and lost none: each live event also carries the feed's `id`, `clock`, `text`,
+`play_type`, `at`, `player_id` and, on a goal, `shirt`; each match `live_teams`, and `_cards_owed` between a look
+that announced nothing (another process had the turn, the look failed) and the next one that runs to its end: the
+goals and red cards that look was the first to hold, which a match's first sight must not take for said. The in-play
+engine and the bet tracker read what they read before.
 
 ### Prices for the fixtures
 

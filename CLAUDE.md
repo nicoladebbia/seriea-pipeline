@@ -1115,8 +1115,173 @@ CORRECTNESS and found four defects, all now closed. Read this before adding a ca
   reader takes for a key (its values are empty now). The quiet hours of 2026-08-27 live in
   `data/notification_preferences.json` (the code's default is off): the file was gone with
   the rebuild and was written again that day, 23:00 to 07:00.
+- **A live match is picture cards and short lines, each sent once (2026-12-14,
+  `scripts/data/live_cards.py`).** A goal was one text line with the scorer; the minute past
+  90 was printed as "92' (added time)", a goal at 45'+2' as "45'", and a red card was said
+  only with a bet on the match. Now `live_cards.announce` is the one place a look at the feed
+  becomes cards (`live_monitor._send_live_event_notifications` hands it the look and the
+  gate; both the fast tick and the slow poll go through it):
+  - **Goal, half time and full time are pictures** (`scripts/pipeline/match_cards.py`: 1280 x
+    800, the two kit colours, both crests, the score; no network inside). A goal card carries
+    the minute as the feed writes it ("90'+2'"), how it was scored and who made it, read
+    from the feed's own sentence by the shot table's reader (`espn_record.shot_wording`:
+    one reader, so the card and the table cannot read a sentence two ways), and the scorer's
+    cut-out. The caption is the text card: a picture Telegram refuses, or one that cannot
+    be drawn, goes as that text (`notify(tg_photo=)` → `_notify_telegram_photo`; the history
+    row says `telegram_transport`). An own goal counts for the other side and names the man.
+  - **Lines:** added time when the fourth official shows it (once a half; "0 minutes" and a
+    first half's board read after the half are not said), a red card for every Serie A
+    match (straight or second yellow), a penalty given (who won it or gave it away, VAR or
+    not; not said when its goal or miss is already in the same look), a penalty saved /
+    missed / off the woodwork, a penalty the VAR takes back (only when the penalty had been
+    announced). The half-time card is back, as a picture with the scorers and the half in
+    numbers (the 2026-08-27 cut removed a text line that said the score and nothing else);
+    it is sent when the feed's clock says `HT`, by whichever look sees it first.
+  - **A goal ruled out corrects its own card.** Three ways to know, in order: the feed's
+    "GOAL OVERTURNED BY VAR" line names the deleted play's id; else the same line by the man
+    and the minute; else the goal is gone from the feed while the scoreboard is a goal short
+    for `GONE_FOR_S` (20 s: the feed rewrites its list, one look is not enough). Then the
+    card's caption is struck through (`edit_telegram_card`, the picture stays) and ONE line
+    gives the corrected score. A goal "confirmed following VAR review" changes nothing; a
+    goal ruled out before anybody was told is never announced; a card the chat never took
+    (quiet hours held it, Telegram was down; the Mac's own banner is not the chat) is not
+    corrected. **The first way is what the feed says; the other two are readings of it**,
+    and a reading strikes a goal only when the feed no longer lists it AND its scoreboard
+    counts fewer goals for that side than stand on file (`short_for`), never off an older
+    copy of the feed. An edge that serves an older copy lists a goal fewer and counts a goal
+    fewer, which is what a goal ruled out looks like; a copy is older when its clock is
+    behind one already read or, in the same minute, when its commentary has fewer lines
+    (`clock_high` / `feed_high`, `live_espn.feed_position`). A goal struck on a reading that
+    the feed lists and counts again, for as long as it took to strike it (`back_since`,
+    the same `GONE_FOR_S`), stands: its card is put right and one "Goal stands" line is
+    sent (`notify_goal_stands`). From then on it is a goal like any other.
+  - **Once is a file: `data/pipeline/live_cards_sent.json`.** Per fixture (its clubs AND its
+    day), each event under ESPN's own id with its Telegram message id, and the half-time /
+    full-time latches; written right after each send, before the next card is built. The
+    loop ends itself for new code mid-match, and the fast tick saves the matchday file once,
+    at the end of its pass and outside any `finally`, so the matchday's latches could not be
+    the record. An event is known by ESPN's id and, for a feed that gives it a new one, by
+    its kind, its minute WITH the added time and the man (`_same_event`: a second yellow
+    and the red card it brings, or two goals of one man in one stoppage period, share a
+    minute and a name). A match seen for the first time
+    announces only the last ten minutes (`FIRST_SIGHT_OLD_MIN`) and nothing of a half
+    already over; a match whose cards are off is still written down, so a bet landing on it
+    later does not release an hour of old goals. What the matchday file already held is
+    asked at that first sight alone (`held_before`: written down, unsent); after it this
+    file answers by itself, so a look that announced nothing says its events at the next.
+    **One process announces at a time**
+    (`live_cards.one_at_a_time`, a flock on `data/pipeline/.live_cards.lock`): the
+    dashboard's "poll now" (`/api/live/trigger`) runs the same poll in the web process, and
+    without the lock both read the state, both sent the goal, and the later write dropped
+    the other's records. The turn is held while cards are sent, so a caller waits
+    `LOCK_WAIT_S` (4 s) for it and then leaves its look to the next one (the fast tick, five
+    seconds on), writing nothing. The full-time send in `poll_once` asks for it the same
+    way and stays unlatched for the next poll. A lock that cannot be made at all is an ERROR
+    in the log and the cards go out: twice is the cheaper failure.
+  - **Priority is unchanged:** everything goes through `live_pings_allowed`, URGENT only with
+    a bet on the match, NORMAL otherwise (quiet hours hold it). The journal is read at a
+    match's first sight (are its pictures worth making ready?) and when there is something
+    to say, no longer at every tick. A look that holds two goals asks the bets again for
+    the card whose score is not the last one: the 1-0 card said "winning" for an Over the
+    second goal had won.
+  - **The scorer's picture** is Lega Serie A's own cut-out (`scraper/lega_seriea.py`, no
+    key): joined by side and shirt number, confirmed by a word of the name; two men who fit
+    are nobody. A light client (season read from the league's page, a line-up asked once per
+    match, a picture once, a man with no picture asked again after a month, a refusal parks
+    the source six hours, every attempt on file in `data/external/lega/source.json`), and
+    `GOAL_CARD_PLAYER_PHOTOS=off` asks nothing. An id from the league's answer names a file
+    and the next request only when it is letters, digits, "-" and "_" (`_safe_id`).
+  - **What a card may wait for:** the league's site three seconds a card (`PHOTO_BUDGET_S`),
+    a crest two, once (`CREST_BUDGET_S`; one that could not be fetched is not asked again
+    for ten minutes, `CREST_RETRY_S`: with the image host down every card of the evening
+    waited for both). A download is read in pieces and dropped when its time is up
+    (`lega_seriea.read_within`): a request's timeout bounds each read of the socket, and a
+    body that drips runs for minutes inside it. Telegram's upload has 15 s and one try; an
+    answer that does not come is read as "not taken" and the text card follows, so a slow
+    Telegram can leave the picture AND the text in the chat. That is chosen: an alert lost
+    to its picture is the failure the fallback exists for.
+  - **Tests ask no site and draw no picture unless they say so** (`tests/conftest.py::
+    _live_cards_isolated`: the state, the crests and the league's files in `tmp_path`, the
+    renderer and the fetches stubbed; the tripwire also holds `_telegram_call`, the request
+    behind a picture and an edit). `tests/test_live_cards.py` cuts real summaries back
+    minute by minute through the feed's reader and the monitor's merge.
+  - **Not seen live yet:** a goal overturned while the loop runs. An archive is the match
+    after its last whistle; the feed before the review is rebuilt in the tests from the
+    match's own events. Measured on the one match recorded live (Juventus v Monza): a
+    goal's first appearance lists the scorer alone and adds the man who made it half a
+    minute later (the sentence has him at once, and the card reads the sentence); over 93
+    copies of the feed the commentary never lost a line, and the goal's own line was in the
+    copy that first listed the goal (what `feed_position` rests on, on one match).
+  - **Closed by the review of that change, the same day.** (1) An event was also known by
+    "kind, minute, man" with the added time and the card's colour left out: a sending-off
+    seen one look after its caution, and the second of two goals of one man in one stoppage
+    period, were events already seen and never sent. The test had both cards arrive in one
+    look. (2) The overturned line read by the man and the minute struck a goal that stood:
+    the goal it rules out may never have been listed (Fiorentina v Bologna, 66'), and a
+    goal of two minutes before fitted. Every later card of the match was then a goal short.
+    (3) The same line was asked of every NEW goal for as long as it stayed in the feed, so
+    a goal the same man scored a minute later was never announced: only a line first seen
+    at that look is asked. (4) to (7) are the lock, the stale copy, the bets at each card's
+    score and the picture budget above. (8) What only the cards read from the feed (the
+    commentary's notices, the clubs, the shirt numbers) is read apart in
+    `fetch_live_data_for_match`: a line nobody has seen yet is logged and costs the cards,
+    not the score and the events of every tick. Each fix was taken out again and its test
+    seen to fail. **What a feed says and what you read off it are two kinds of evidence:
+    act at once on the first, and on the second only when the feed's own count agrees, with
+    a way back. And a key that tells two events apart needs every field that can differ
+    between them, tested with the two arriving in separate looks.**
+  - **Closed by the second review, the same day.** (1) "Older than one already read" was
+    asked of the match clock, which turns once a minute, and a copy an edge hands out again
+    is a few seconds old: twenty seconds of the copy from just before a goal struck a goal
+    that stood, and ONE look at the copy from just before a ruling brought back a goal that
+    had rightly been ruled out, for good (a goal that "stands again" was never read as gone
+    a second time, so every later card was a goal out and the next goal the feed dropped
+    for a moment was struck in its place). A copy is told from a newer one of the same
+    minute by its commentary; the way back asks the twenty seconds the way out asks; and
+    nothing is exempt afterwards. (2) "A card nobody received is not corrected" counted the
+    Mac's banner, which shows whatever Telegram did: with Telegram down at the goal and back
+    at the review, the chat's first word of the goal was that it had been ruled out. The
+    test's stand-in said the banner had not shown either. (3) The lock was waited for
+    without end and held through every send (a minute a card with Telegram not answering),
+    with the dashboard's request inside it. A caller that is not given the turn in four
+    seconds leaves the look alone. That was safe only once "already announced" stopped being
+    asked of the matchday file as well: the look's events were in it by the next look, and a
+    look that announced nothing had lost them for good. (4) "A goal short" and "counted
+    again" are asked of the goal's own side, against the goals the feed lists at that look:
+    with the totals, a goal the scoreboard already counted for the other club hid a goal
+    ruled out, and a new goal on top spoke for a struck one. After a ruling the scoreboard
+    is believed again once it has shown the corrected score (`board_agreed`); it was never
+    asked again, and the scoreboard counts a goal before the list holds it: a line sent in
+    that gap said the score a goal behind, for the rest of such a match. The fixes of the
+    first review were taken out again too: the
+    check itself had passed a mutant once, on the bytecode of the mutant before it (two
+    files of one size written in one second; it runs with `python -B` now). **A guard reads
+    a clock: ask how often that clock moves against how fast the thing it guards against
+    arrives. And the way back from a reading asks at least what the way in asked.**
+  - **Closed by the third review, the same day** (of the second review's fixes alone).
+    (1) A look that is not given the turn writes nothing down, which is safe once the
+    sent-state knows the match. At a match's FIRST sight the matchday's own events are
+    taken as said by whoever ran before, and the refused look's goal was in the matchday
+    file by the second look: "held before", never said. A look writes on the matchday
+    entry what it is the first to hold (`_cards_owed`, `live_cards.OWED`) before it asks
+    for its turn, and the note is taken off when a look has run to its end; an event owed
+    is not held before. (2) "Counted again" left the goals with no side out of its count,
+    the struck goal included: such a goal stood again on a scoreboard that never showed
+    it. (3) The test of "back for one look does not stand" passed on an older copy of the
+    feed (its frame of the 61st minute handed in at the 63rd held fewer lines), so the
+    rule it names was never run: the frames are of one minute and one length now, and the
+    test fails with the wait kept across the gap. (4) "The penalty is taken back" asked
+    whether the award's card was sent, not whether the chat took it (the goal's rule,
+    again). (5) While a struck goal is listed and counted again and has not yet stood for
+    its twenty seconds, the scoreboard is not believed: a line sent then said the score
+    with the goal the chat had been told does not count. Seven more mutants, each caught.
+    **A test of "nothing happens" passes for every reason nothing can happen: assert the
+    state the rule leaves behind (here the time the wait started again), not only the
+    silence.**
 - Tests: `tests/test_notify_gaps.py`, `tests/test_live_ping_gate.py`,
-  `tests/test_telegram_commands.py`, plus the existing `tests/test_notify_dedup.py`.
+  `tests/test_telegram_commands.py`, plus the existing `tests/test_notify_dedup.py`; for
+  the live cards `tests/test_live_cards.py`, `tests/test_notify_photo.py`,
+  `tests/test_match_cards.py`, `tests/test_lega_seriea.py`.
 
 ### Symptom: "health-monitor flags 64 sparse columns CRITICAL but they're known-empty by design"
 
