@@ -76,6 +76,32 @@ _PLAYER_BET_TYPES = {
     "Assist giocatore": "player_assists",
 }
 
+# A player line quoted at a WHOLE number, per (bookmaker, market): the model's .5
+# line it is the same bet as. Only what the prices themselves settle is listed;
+# a whole-number line with no entry here keeps its own key, which no model row
+# maps to, so it is never priced (and `grade`'s refund-on-the-line never meets it).
+#
+# William Hill, shots on target, Over (the only book and market that does it in
+# the archive: data/odds_snapshots/pick_markets_*.json.gz, 2026-12-13/14, four
+# events, 114 players it prices beside 1xBet's .5 ladder; the cut is
+# tests/fixtures/odds_api/event_player_sot_whole_lines_20261213.json). Its ladder
+# is 0.5, 1.0, 2.0, 3.0. Three readings of "Over N" and what each predicts:
+#   "N or more" (= Over N-0.5): no. It quotes 0.5 AND 1.0 for the same player at
+#     prices never closer than 1.52x, and its 1.0 pays e^1.04 of 1xBet's Over 0.5.
+#   "more than N, stake back on exactly N": no for 1.0. On the 26 players it has
+#     at Over 0.5 <= 1.60 (where the readings come apart; the two books' Over 0.5
+#     agree there within 2%, sd 7%), William Hill pays e^0.47 (60%) MORE than that
+#     bet is worth on 1xBet's own ladder (1 + P(0) / P(2+)): no book pays that.
+#   "more than N" (= Over N+0.5): yes for 1.0 (William Hill 1.0 against 1xBet
+#     Over 1.5: +4%, sd 17%) and for 2.0 (against Over 2.5: -5%, sd 25%, where the
+#     refund reading would have it pay 19% over fair).
+# 3.0 pays 31% UNDER 1xBet's Over 3.5 and 23% under the refund price: the prices
+# do not say which bet it is. Left out, with every other book and market.
+# tests/test_picks.py takes every number here again from the cut.
+WHOLE_LINE_MEANS: dict[tuple[str, str], dict[float, float]] = {
+    ("William Hill", "player_shots_on_target"): {1.0: 1.5, 2.0: 2.5},
+}
+
 
 def _deaccent(s: str) -> str:
     n = unicodedata.normalize("NFD", s or "")
@@ -148,6 +174,28 @@ def price_key_for_row(row: dict) -> tuple | None:
         ou = _ou_parts(sel)
         return (mk, ou[0], ou[1], player) if ou else None
     return None
+
+
+def side_and_line(market_key: str | None, selection: str | None) -> tuple[str, float] | None:
+    """('over' | 'under' | 'home' | 'away', the line) of a row that sits on a
+    ladder of lines, or None. The pick journal stores it (``extra.side`` /
+    ``extra.line``) and the grader reads it back."""
+    if market_key == "player_assists":
+        return ("over", 0.5)
+    if market_key == "spreads":
+        return _ah_parts(selection or "")
+    return _ou_parts(selection or "")
+
+
+def outcome_family(market_key: str | None, selection: str | None, player: str | None) -> tuple:
+    """The lines of one count in one direction are ONE outcome looked at through
+    several thresholds: a player's shots over 0.5 / 1.5 / 2.5, the match's goals
+    over 1.5 / 2.5, the home side at -0.5 / -1.5. They win and lose together, so
+    the paper journal takes one line of a family and the priced-row record's
+    report counts a family once. A row on no ladder is its own family."""
+    parts = side_and_line(market_key, selection)
+    who = _deaccent(player or "")
+    return (market_key, who, parts[0]) if parts else (market_key, who, selection)
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +370,10 @@ def _unstamped_price_book(odds_match: dict | None, extra_match: dict | None,
                         if name == "Yes":
                             key = (mk, "yes", None, _deaccent(desc))
                         elif name in ("Over", "Under") and point is not None:
-                            key = (mk, name.lower(), float(point), _deaccent(desc))
+                            player_line = float(point)
+                            if name == "Over":  # a whole-number line the prices settle the meaning of
+                                player_line = WHOLE_LINE_MEANS.get((title, mk), {}).get(player_line, player_line)
+                            key = (mk, name.lower(), player_line, _deaccent(desc))
                     if key is not None:
                         raw.setdefault(key, []).append((price, title))
         for key, prices in raw.items():
@@ -343,6 +394,18 @@ def _feed_players(book: dict[tuple, dict]) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 # Candidates and labels
 # ---------------------------------------------------------------------------
+def book_key_for_row(row: dict, feed: dict[str, list[str]]) -> tuple | None:
+    """The key a row is priced under in ONE price book: ``price_key_for_row``
+    with the player's name as that book's feed spells it (``feed`` =
+    ``_feed_players(book)``). None when the row has no market on the feed or the
+    feed's names do not settle who the player is."""
+    key = price_key_for_row(row)
+    if key is None or not key[3]:
+        return key
+    feed_name = _match_player(row["player"], feed.get(key[0]) or [])
+    return None if feed_name is None else (key[0], key[1], key[2], feed_name)
+
+
 def annotate_rows(rows: list[dict], book: dict[tuple, dict]) -> int:
     """Attach the real price (odds, book, n_books, implied, edge) IN PLACE to
     every row that has one; returns how many were priced. Player names are
@@ -350,15 +413,10 @@ def annotate_rows(rows: list[dict], book: dict[tuple, dict]) -> int:
     feed = _feed_players(book)
     n = 0
     for r in rows:
-        key = price_key_for_row(r)
+        key = book_key_for_row(r, feed)
         if key is None:
             continue
-        mk, sel, pt, player = key
-        if player:
-            feed_name = _match_player(r["player"], feed.get(mk) or [])
-            if feed_name is None:
-                continue
-            key = (mk, sel, pt, feed_name)
+        mk = key[0]
         e = book.get(key)
         if not e or e["odds"] < MIN_ODDS:
             continue
@@ -445,6 +503,7 @@ def attach_prices(match_key: str, payload: dict, league: str = "serie_a") -> dic
     priced = rank_candidates(price_rows(rows, book), band)
     payload["pick"] = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates,
                                        band=band, priced=priced)
+    payload["pick"]["paper"] = [_pick_view(c) for c in paper_candidates(payload["pick"], priced)]
     payload["shortlist"] = build_shortlist(priced, match_key=match_key, slip=slip, cfg=cfg,
                                            promo_state=promo_state, bankroll=bankroll,
                                            betting_enabled=betting_enabled,
@@ -506,8 +565,14 @@ def rank_candidates(cands: list[dict], band: tuple[float, float]) -> list[dict]:
         c["longshot"] = (c.get("probability_pct") or 0) < MIN_PROB_PCT
         c["thin"] = (c.get("n_books") or 0) < 2
         c["in_band"] = lo <= c["edge_pct"] <= OVERCONFIDENCE_CAP and not c["longshot"]
-    return sorted(cands, key=lambda c: (c["overconfident"] or c["longshot"], not c["in_band"],
-                                        _TIER_RANK.get(c.get("tier"), 3), c["thin"], -c["edge_pct"]))
+    return sorted(cands, key=rank_key)
+
+
+def rank_key(c: dict) -> tuple:
+    """Where a flagged candidate sorts (see ``rank_candidates``). The one order:
+    the priced-row record's "open now" list sorts rows of several matches by it."""
+    return (bool(c["overconfident"] or c["longshot"]), not c["in_band"],
+            _TIER_RANK.get(c.get("tier"), 3), bool(c["thin"]), -c["edge_pct"])
 
 
 def _engine_verdict(match_key: str, slip: dict, candidates: dict) -> dict | None:
@@ -912,7 +977,10 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
         om = odds.get(match_key) or {}
         ev = _pick_event_for(store, match_key)
         book = build_price_book(om, extra.get(match_key), ev, extra_stamp=_extra_stamp(extra_file, match_key))
-        line = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates, band=band)
+        # ONE ranked list: the line, the paper journal and the priced-row record
+        # all read these objects, so no two of them can hold two edges for one bet
+        priced = rank_candidates(price_rows(rows, book), band)
+        line = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates, band=band, priced=priced)
         ko = _kickoff(om.get("commence_time") or (ev or {}).get("commence"))
         if ko and ko < now:
             # kicked off: the /picks card listed Roma–Atalanta 40 minutes into
@@ -925,7 +993,10 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
         line.update({"date": pred.get("date"), "kickoff_utc": ko.isoformat() if ko else None,
                      "league": league, "home_team": pred.get("home_team"), "away_team": pred.get("away_team"),
                      "prices_fetched_at": (ev or {}).get("fetched_at")})
-        lean = line.get("pick") if line["label"] == LABEL_LEAN else line.get("lean")
+        # what the T-30 run takes on paper for this match, in journal order: the
+        # card and the journal read this one list
+        paper = paper_candidates(line, priced)
+        line["paper"] = [_pick_view(c) for c in paper]
         if journal and ko and timedelta(0) <= (ko - now) <= timedelta(hours=PICK_JOURNAL_WINDOW_H):
             # the headline, the best exotic angle AND every other in-band angle
             # build a record: the promotion bar is per MARKET (50 settled), and
@@ -933,7 +1004,15 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
             # add_bet dedups match+selection; edges above its cap are rejected there
             ids = []
             real_ids = []
-            for cand in _journal_candidates(line, lean):
+            held = _journaled_families(match_key, pred.get("date") or today)
+            for cand in paper:
+                mine = (cand.get("market_key"), cand.get("selection"), _deaccent(cand.get("player") or ""))
+                theirs = held.get(outcome_family(cand.get("market_key"), cand.get("selection"), cand.get("player")))
+                if theirs is not None and theirs != mine:
+                    # an earlier run inside the window took another line of this
+                    # family (the price moved and another threshold ranks first
+                    # now): the family has its one line
+                    continue
                 bet_id = journal_lean(match_key, pred.get("date") or today, cand, league, placed_at=now)
                 if bet_id and bet_id not in ids:
                     ids.append(bet_id)
@@ -964,25 +1043,67 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
     return out
 
 
-def _journal_candidates(line: dict, lean: dict | None) -> list[dict]:
+def paper_candidates(line: dict, ranked: list[dict] | None = None) -> list[dict]:
+    """What a T-30 run would journal on paper for a built line (see
+    ``_journal_candidates``): the slate, the match page and the /picks card all
+    show this list, so none of them names a paper bet the journal does not take."""
+    lean = line.get("pick") if line.get("label") == LABEL_LEAN else line.get("lean")
+    return _journal_candidates(line, lean, ranked)
+
+
+def _journal_candidates(line: dict, lean: dict | None, ranked: list[dict] | None = None) -> list[dict]:
     """What the T-30 run paper-journals for one match, in order: the headline
     (even below the band — it is what the card shows), the best exotic angle,
-    then every other alternative / exotic angle INSIDE the credible band. An
-    angle below the band is shown, not journaled: the record must be of bets
-    the engine would size, or the bar it feeds measures the wrong thing."""
+    then every other angle INSIDE the credible band. An angle below the band is
+    shown, not journaled: the record must be of bets the engine would size, or
+    the bar it feeds measures the wrong thing.
+
+    ``ranked`` is the match's whole ranked list (``rank_candidates``). Until
+    2026-12-14 only the lists the card displays were read (six alternatives,
+    three exotics): a match with twenty in-band player rows journaled the two
+    or three that happened to be on the card, about eight prop picks a round,
+    and a prop market was years from the bar's 50 settled. Without it (an older
+    caller) the display lists are read, as before.
+
+    One entry per selection, and ONE line per outcome family, the best-ranked
+    (``outcome_family``): a player's shots over 0.5 and over 1.5 are one event
+    seen twice, and two rows of it in the record count one result as two."""
     out: list[dict] = []
     seen: set[tuple] = set()
+    families: set[tuple] = set()
     head = [lean, (line.get("exotic") or [None])[0]]
-    rest = [c for c in (line.get("alternatives") or []) + (line.get("exotic") or []) if c.get("in_band")]
+    pool = ranked if ranked is not None else (line.get("alternatives") or []) + (line.get("exotic") or [])
+    rest = [c for c in pool if c.get("in_band")]
     for cand in head + rest:
         if not cand or not cand.get("market_key"):
             continue
         key = (cand.get("market_key"), cand.get("selection"), cand.get("player"))
-        if key in seen:
+        family = outcome_family(cand.get("market_key"), cand.get("selection"), cand.get("player"))
+        if key in seen or family in families:
             continue
         seen.add(key)
+        families.add(family)
         out.append(cand)
     return out
+
+
+def _journaled_families(match_key: str, date: str) -> dict[tuple, tuple]:
+    """Outcome family -> the (market, selection, player) the pick journal
+    already holds for this fixture (its clubs AND its day). A T-30 run prices
+    every fixture inside three hours, so a match is journaled by two or three
+    runs; the family's line is the first one taken."""
+    from scripts.betting.bet_journal import _load_journal
+    held: dict[tuple, tuple] = {}
+    for bet in (_load_journal(PICKS_JOURNAL_PATH).get("bets") or {}).values():
+        if bet.get("match") != match_key or str(bet.get("date") or "")[:10] != str(date)[:10]:
+            continue
+        player = (bet.get("extra") or {}).get("player")
+        selection = bet.get("selection") or ""
+        if player:  # journal_lean wrote "Player Over 0.5"
+            selection = selection.replace(f"{player} ", "", 1)
+        held.setdefault(outcome_family(bet.get("market"), selection, player),
+                        (bet.get("market"), selection, _deaccent(player or "")))
+    return held
 
 
 def _mirror_if_promoted(picks_bet_id: str, state: dict | None) -> str | None:
@@ -1012,9 +1133,7 @@ def journal_lean(match_key: str, date: str, lean: dict, league: str, *, placed_a
     from scripts.betting.bet_journal import add_bet
     from scripts.betting.betting_unified import PAPER_STAKE, price_is_takeable
     mk = lean.get("market_key")
-    ou = (("over", 0.5) if mk == "player_assists" else
-          _ah_parts(lean.get("selection") or "") if mk == "spreads" else
-          _ou_parts(lean.get("selection") or ""))
+    ou = side_and_line(mk, lean.get("selection"))
     # The record written here is what promotes a market to real stakes, so each
     # entry says what its price was. With no Odds API capture the slate is
     # priced from the free fixtures file ("best of market" over a sample a day
@@ -1046,10 +1165,35 @@ def journal_lean(match_key: str, date: str, lean: dict, league: str, *, placed_a
 # ---------------------------------------------------------------------------
 # Grading
 # ---------------------------------------------------------------------------
+_PLAYER_COUNT_COLUMN = {"player_shots": "total_shots", "player_shots_on_target": "shots_on_target",
+                        "player_goal_scorer_anytime": "goals", "player_assists": "assists"}
+
+
+def grade(bet: dict, res: dict | None, h1: tuple[int, int] | None,
+          player_row: dict | None) -> tuple[str | None, str | None]:
+    """(outcome, what it was graded on) of one pick-engine bet: the outcome as
+    ``_grade`` gives it, and beside it the score or the player's count that
+    decided it ("2-1", "0-0 / 2-1" for half time / full time, "3" shots, "did
+    not play"). (None, None) while it cannot be graded."""
+    outcome = _grade(bet, res, h1, player_row)
+    if outcome is None:
+        return None, None
+    mk = bet.get("market") or ""
+    if mk.startswith("player_"):
+        if (player_row or {}).get("_did_not_play"):
+            return outcome, "did not play"
+        return outcome, str(int((player_row or {})[_PLAYER_COUNT_COLUMN[mk]]))
+    ft = None if res is None else f"{int(res['home_score'])}-{int(res['away_score'])}"
+    half = None if h1 is None else f"{h1[0]}-{h1[1]}"
+    if mk == "halftime_fulltime":
+        return outcome, f"{half} / {ft}"
+    return outcome, half if mk in _FIRST_HALF_MARKETS else ft
+
+
 def _grade(bet: dict, res: dict | None, h1: tuple[int, int] | None,
            player_row: dict | None) -> str | None:
-    """'won' / 'lost' / 'push' / None (not gradable yet). `res` carries the
-    full-time score, `h1` the first-half score, `player_row` the player's
+    """'won' / 'lost' / 'push' / 'void' / None (not gradable yet). `res` carries
+    the full-time score, `h1` the first-half score, `player_row` the player's
     counts for the match. Side/line come from the entry's `extra`."""
     mk = bet.get("market") or ""
     sel = bet.get("selection") or ""
@@ -1099,15 +1243,20 @@ def _grade(bet: dict, res: dict | None, h1: tuple[int, int] | None,
     if mk == "halftime_fulltime" and h1 and ft:
         return "won" if sel == f"{_wdl(h1)}/{_wdl(ft)}" else "lost"
     if mk.startswith("player_") and player_row is not None:
-        col = {"player_shots": "total_shots", "player_shots_on_target": "shots_on_target",
-               "player_goal_scorer_anytime": "goals", "player_assists": "assists"}.get(mk)
+        col = _PLAYER_COUNT_COLUMN.get(mk)
         if col is None:
             return None
         if player_row.get("_did_not_play"):
             # the match's stats are in and the player has no row (or 0 minutes):
             # he never entered — books void a player prop, so does the paper record
             return "void"
-        count = int(player_row.get(col) or 0)
+        held = player_row.get(col)
+        if held is None or held != held:
+            # a count the record does not hold is not a 0: nothing to grade on
+            # (it was `int(x or 0)`: a blank read as zero shots, a NaN raised
+            # and ended the whole settling run)
+            return None
+        count = int(held)
         if mk == "player_goal_scorer_anytime":
             return "won" if count >= 1 else "lost"
         return _ou(count)
@@ -1115,6 +1264,7 @@ def _grade(bet: dict, res: dict | None, h1: tuple[int, int] | None,
 
 
 _FIRST_HALF_MARKETS = ("h2h_h1", "totals_h1", "btts_h1", "double_chance_h1")
+_NOT_PLAYED = ("postponed", "cancelled", "suspended", "walkover")
 
 
 def _needs_first_half(bet: dict) -> bool:
@@ -1145,10 +1295,120 @@ def _first_half_scores() -> dict[str, tuple[int, int]]:
 
 
 def _timeline_match_ids() -> set[str]:
-    if not GOAL_TIMELINE.exists():
-        return set()
+    """Every match the goal timeline covers: the matches of its goals and those
+    of the universe file written beside it (every match with ANY incident row).
+    A goalless match has no goal row: read from the timeline alone it was "not
+    in the timeline" and its first-half picks stayed pending for good (Cagliari
+    v Venezia 0-0 on 2026-12-12, the one first-half pick of 46 never graded)."""
     import pandas as pd
-    return set(pd.read_parquet(GOAL_TIMELINE, columns=["match_id"])["match_id"].astype(str))
+    ids: set[str] = set()
+    for path in (GOAL_TIMELINE, GOAL_TIMELINE.with_name("goal_timeline_universe.parquet")):
+        if path.exists():
+            ids |= set(pd.read_parquet(path, columns=["match_id"])["match_id"].astype(str))
+    return ids
+
+
+class SettlingRun:
+    """What ONE settling run knows of the played matches, each read once: the
+    results it was handed, the first-half scores (the goal timeline, else
+    ESPN's key events for a finished match, asked once per fixture) and the
+    player rows. ``graded`` is THE grade of a pick-engine bet: the paper
+    journal (``settle_picks``) and the priced-row record
+    (``priced_rows.grade_pending``) both ask it, so a row and the bet taken on
+    it cannot be graded two ways.
+
+    A bet here is {match, date, league, market, selection, extra: {player,
+    side, line}}: a journal entry as it is, or a priced row put in that shape.
+    """
+
+    def __init__(self, results: dict[str, dict] | None = None):
+        self.results = results or {}
+        self._h1_scores: dict[str, tuple[int, int]] | None = None
+        self._timeline_ids: set[str] = set()
+        self._espn_h1: dict[str, tuple[int, int] | None] = {}
+        self._pms: Any = None
+        self._squads: dict[tuple[str, str, str], tuple[int, dict[str, list[dict]]]] = {}
+
+    def _first_half(self, bet: dict, res: dict | None, canon: str, home: str, away: str) -> tuple[int, int] | None:
+        if self._h1_scores is None:
+            self._h1_scores = _first_half_scores()
+            self._timeline_ids = set(self._h1_scores) | _timeline_match_ids()
+        if canon in self._timeline_ids:
+            # the timeline holds the match; no row of it in the first half is 0-0
+            return self._h1_scores.get(canon, (0, 0))
+        if _needs_first_half(bet) and (res or {}).get("status", "").lower() == "finished":
+            # the Sofascore incidents feed stopped at 2026-08-24 (API challenge):
+            # without this every first-half pick stayed pending forever
+            if canon not in self._espn_h1:
+                self._espn_h1[canon] = _first_half_from_espn(bet.get("league") or "serie_a",
+                                                             str(bet.get("date") or ""), home, away)
+            return self._espn_h1[canon]
+        return None
+
+    def _squad_rows(self, date: str, home: str, away: str) -> tuple[int, dict[str, list[dict]]]:
+        """(rows on disk for the two clubs that day, those rows by folded name)."""
+        key = (date, home, away)
+        if key not in self._squads:
+            if self._pms is None:
+                import pandas as pd
+                self._pms = pd.read_parquet(PMS_PATH, columns=["date", "team", "player_name", "goals", "assists",
+                                                               "total_shots", "shots_on_target", "minutes"])
+            pms = self._pms
+            sub = pms[(pms["date"].astype(str) == date) & (pms["team"].isin([home, away]))]
+            by_name: dict[str, list[dict]] = {}
+            for row in sub.to_dict("records"):
+                by_name.setdefault(_deaccent(row.get("player_name") or ""), []).append(row)
+            self._squads[key] = (len(sub), by_name)
+        return self._squads[key]
+
+    def _player_row(self, bet: dict, home: str, away: str) -> dict | None:
+        player = (bet.get("extra") or {}).get("player")
+        if not player or not PMS_PATH.exists():
+            return None
+        on_disk, by_name = self._squad_rows(str(bet.get("date")), home, away)
+        hit = by_name.get(_deaccent(player), [])
+        if len(hit) == 1:
+            row = dict(hit[0])
+            if not float(row.get("minutes") or 0):
+                row["_did_not_play"] = True
+            return row
+        if not hit and on_disk >= MIN_STAT_ROWS_FOR_DNP:
+            # both squads' stats are on disk and he is not among them:
+            # benched and never used (Pašalić, 2026-09-05) -> void, not pending
+            return {"_did_not_play": True}
+        return None
+
+    def graded(self, bet: dict, *, kept: dict | None = None) -> dict | None:
+        """{outcome, actual, score, kickoff} of one bet, or None while it cannot
+        be graded: full-time markets need the result, first-half markets the
+        first-half score, a player prop the player's row (or both squads' rows
+        with him in neither: he never entered, void).
+
+        ``kept``: this bet's own result as the caller holds it from an earlier
+        run (the priced rows keep the score they read), used when the run was
+        handed none for the bet's fixture. It is this ONE bet's: the results
+        are keyed by the two clubs, who meet again next season."""
+        from scripts.betting.bet_journal import result_is_for_bet
+        match = bet.get("match", "")
+        home, _, away = match.partition(" vs ")
+        res = self.results.get(match)
+        if res is not None and not result_is_for_bet(res, bet.get("date")):
+            res = None  # the same pairing on another day
+        if res is None:
+            res = kept
+        canon = f"{bet.get('date')}_{home}_{away}"
+        h1 = self._first_half(bet, res, canon, home, away)
+        player_row = self._player_row(bet, home, away)
+        scored = res if res and res.get("home_score") is not None else None
+        if res and (res.get("status") or "").lower() in _NOT_PLAYED:
+            outcome, actual = "void", (res.get("status") or "").lower()
+        else:
+            outcome, actual = grade(bet, scored, h1, player_row)
+        if outcome is None:
+            return None
+        return {"outcome": outcome, "actual": actual,
+                "score": None if scored is None else f"{int(scored['home_score'])}-{int(scored['away_score'])}",
+                "kickoff": (res or {}).get("commence_time") or None}
 
 
 def settle_picks(results: dict[str, dict] | None = None) -> dict:
@@ -1156,64 +1416,22 @@ def settle_picks(results: dict[str, dict] | None = None) -> dict:
     completed dict); first-half markets need the goal timeline to hold the
     match; player props need the player's row in player_match_stats. Anything
     else stays pending and is counted once."""
-    from scripts.betting.bet_journal import get_pending_bets, result_is_for_bet, settle_bet
+    from scripts.betting.bet_journal import get_pending_bets, settle_bet
     pending = get_pending_bets(journal_path=PICKS_JOURNAL_PATH)
     summary = {"settled": 0, "won": 0, "push": 0, "voided": 0, "pending": len(pending),
                "ungradable": 0}
     if not pending:
         return summary
-    results = results or {}
-    h1_scores = _first_half_scores()
-    tl_ids = set(h1_scores) | _timeline_match_ids()
-    espn_h1: dict[str, tuple[int, int] | None] = {}
-    pms = None
+    run = SettlingRun(results)
     for bet in pending:
-        match = bet.get("match", "")
-        home, _, away = match.partition(" vs ")
-        res = results.get(match)
-        if res is not None and not result_is_for_bet(res, bet.get("date")):
-            res = None  # the same pairing on another day
-        canon = f"{bet.get('date')}_{home}_{away}"
-        h1 = h1_scores.get(canon) if canon in tl_ids else None
-        if canon in tl_ids and h1 is None:
-            h1 = (0, 0)  # the timeline holds the match with no first-half goal
-        if h1 is None and _needs_first_half(bet) and (res or {}).get("status", "").lower() == "finished":
-            # the Sofascore incidents feed stopped at 2026-08-24 (API challenge):
-            # without this every first-half pick stayed pending forever
-            if canon not in espn_h1:
-                espn_h1[canon] = _first_half_from_espn(bet.get("league") or "serie_a",
-                                                       str(bet.get("date") or ""), home, away)
-            h1 = espn_h1[canon]
-        player_row = None
-        player = (bet.get("extra") or {}).get("player")
-        if player and PMS_PATH.exists():
-            if pms is None:
-                import pandas as pd
-                pms = pd.read_parquet(PMS_PATH, columns=["date", "team", "player_name", "goals", "assists",
-                                                         "total_shots", "shots_on_target", "minutes"])
-            sub = pms[(pms["date"].astype(str) == str(bet.get("date"))) & (pms["team"].isin([home, away]))]
-            hit = sub[sub["player_name"].map(_deaccent) == _deaccent(player)]
-            if len(hit) == 1:
-                player_row = hit.iloc[0].to_dict()
-                if not float(player_row.get("minutes") or 0):
-                    player_row["_did_not_play"] = True
-            elif len(hit) == 0 and len(sub) >= MIN_STAT_ROWS_FOR_DNP:
-                # both squads' stats are on disk and he is not among them:
-                # benched and never used (Pašalić, 2026-09-05) -> void, not pending
-                player_row = {"_did_not_play": True}
-        status = (res or {}).get("status", "").lower() if res else ""
-        if status in ("postponed", "cancelled", "suspended", "walkover"):
-            outcome = "void"
-        else:
-            outcome = _grade(bet, res if res and res.get("home_score") is not None else None, h1, player_row)
-        if outcome is None:
+        verdict = run.graded(bet)
+        if verdict is None:
             summary["ungradable"] += 1
             continue
+        outcome, score, kickoff = verdict["outcome"], verdict["score"], verdict["kickoff"]
         stake = float(bet.get("stake") or 0)
         odds = float(bet.get("odds") or 0)
         profit = {"won": round(stake * (odds - 1), 2), "lost": -stake}.get(outcome, 0.0)
-        score = None if res is None or res.get("home_score") is None else f"{int(res['home_score'])}-{int(res['away_score'])}"
-        kickoff = (res or {}).get("commence_time") or None
         closing = closing_price_for(bet)
         if settle_bet(bet.get("bet_id", ""), outcome, result_score=score, profit=profit,
                       match_kickoff_at=kickoff, journal_path=PICKS_JOURNAL_PATH, closing_odds=closing):

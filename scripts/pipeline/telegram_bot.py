@@ -2511,16 +2511,21 @@ def _paper_price_note(paper: list[dict], now: datetime | None = None) -> str:
 
 
 def _paper_bets(p: dict, lean: dict | None) -> list[dict]:
-    """The paper bets of one match, in journal order: mirrors
-    picks._journal_candidates (headline lean, best exotic, then every other
-    alternative / exotic inside the band). A candidate without `in_band` (older
-    files, fixtures) counts as in band; one flagged below it is dropped — the
-    card must show what gets journaled, nothing that does not."""
+    """The paper bets of one match, in journal order: the line's own `paper`
+    list (picks.paper_candidates: what the T-30 run journals, from the whole
+    ranked list, one line per player and count). A slate file written before
+    that key existed is read as it was: headline lean, best exotic, then every
+    other alternative / exotic inside the band, a candidate without `in_band`
+    counting as in band. The card must show what gets journaled, nothing that
+    does not."""
     out: list[dict] = []
     seen: set = set()
-    head = [lean, (p.get("exotic") or [None])[0]]
-    rest = [c for c in (p.get("alternatives") or []) + (p.get("exotic") or []) if c.get("in_band", True)]
-    for c in head + rest:
+    if isinstance(p.get("paper"), list):
+        pool = [c for c in p["paper"] if isinstance(c, dict)]
+    else:
+        head = [lean, (p.get("exotic") or [None])[0]]
+        pool = head + [c for c in (p.get("alternatives") or []) + (p.get("exotic") or []) if c.get("in_band", True)]
+    for c in pool:
         if not c or not isinstance(c.get("odds"), int | float):
             continue
         if isinstance(c.get("edge_pct"), int | float) and c["edge_pct"] < 0:
