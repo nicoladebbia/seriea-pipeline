@@ -169,6 +169,8 @@ DESCRIPTIONS: dict[str, str] = {
     "betting/bet_journal.json": "**The one record of a real bet**: price, stake, status, profit, closing price. Everything else about bets is derived from it.",
     "betting/paper_journal.json": "The engine's paper bets (a market on paper, a price nobody can take, real stakes off).",
     "betting/picks_journal.json": "The pick engine's paper record, per market: what the promotion gate scores.",
+    "betting/priced_rows.parquet": "Every row the pick engine priced at T-30 (model number, best price, edge), graded by the pick journal's grader. Not a record of bets; `scripts/betting/priced_rows.py`.",
+    "betting/priced_rows_report.json": "The priced rows' report as last written after a settlement: per market, hit rate against the model, the three policies' return with the fixture as the unit. Derived from the table.",
     "betting/inplay_journal.json": "The in-play paper engine's picks.",
     "betting/market_promotion.json": "The promotion gate's state: per market, paper or real and at what stake, with the reason.",
     "betting/risk_state.json": "The risk gates' last verdict (drawdown, losing run, floor, stopped families).",

@@ -963,6 +963,7 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
         promo_state = {"markets": {}}
 
     picks, n_journaled = [], 0
+    to_record: list[dict] = []   # fixtures inside the T-30 window: every priced row, for the priced-row record
     for pred in preds:
         if not isinstance(pred, dict) or pred.get("league", "serie_a") != league:
             continue
@@ -998,6 +999,9 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
         paper = paper_candidates(line, priced)
         line["paper"] = [_pick_view(c) for c in paper]
         if journal and ko and timedelta(0) <= (ko - now) <= timedelta(hours=PICK_JOURNAL_WINDOW_H):
+            to_record.append({"match": match_key, "date": pred.get("date") or today, "kickoff": ko, "league": league,
+                              "home_team": pred.get("home_team"), "away_team": pred.get("away_team"),
+                              "rows": priced, "book": book})
             # the headline, the best exotic angle AND every other in-band angle
             # build a record: the promotion bar is per MARKET (50 settled), and
             # a market that only ever takes the second slot never reaches it.
@@ -1036,6 +1040,18 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
            "overconfidence_cap": OVERCONFIDENCE_CAP,
            "counts": {lab: sum(1 for p in picks if p["label"] == lab) for lab in order},
            "n_journaled": n_journaled, "picks": picks}
+    if journal:
+        # Every priced row of the fixtures being journaled, kept to be graded
+        # (scripts/betting/priced_rows.py). The paper journal above is the
+        # record of BETS; this is the record of what was priced. A table that
+        # cannot be read or written never costs the journal or the slate: it is
+        # said here, in the slate file and by health_check.check_priced_rows.
+        try:
+            from scripts.betting import priced_rows
+            out["priced_rows"] = priced_rows.record(to_record, now=now)
+        except Exception as e:  # noqa: BLE001
+            log.error("Priced-row record not written: %s", e, exc_info=True)
+            out["priced_rows"] = {"error": f"{type(e).__name__}: {e}"}
     from config.settings import atomic_write_json
     atomic_write_json(PICKS_FILE, out)
     log.info("Picks: %d matches (%s), %d paper entries journaled", len(picks),

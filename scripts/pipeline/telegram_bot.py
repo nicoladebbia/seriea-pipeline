@@ -489,6 +489,9 @@ _COMMANDS: list[dict] = [
     {"command": "record", "menu": "📊 Record mercati: chi ha guadagnato la puntata vera",
      "help": "record per mercato: chi ha guadagnato la puntata vera",
      "group": _GROUP_BETTING, "in_menu": True, "aliases": ["storico"]},
+    {"command": "props", "menu": "🧾 Props: righe aperte ora e record su carta",
+     "help": "props aperte ora (margine positivo) + record su carta di ogni mercato giocatore",
+     "group": _GROUP_BETTING, "in_menu": True},
     {"command": "today", "menu": "📅 Partite di oggi + previsioni",
      "help": "partite di oggi + previsioni",
      "group": _GROUP_BETTING, "in_menu": True, "aliases": ["matches"]},
@@ -2549,6 +2552,21 @@ def _handle_record() -> str:
         return f"Record non disponibile: {e}"
 
 
+def _handle_props() -> str:
+    """/props — the priced-row board (scripts/betting/priced_rows.py): the
+    player rows open now with a positive edge, then each player market's graded
+    rows beside its paper record against the promotion bar. The Money page's
+    "Every priced row, graded" fold reads the same function; nothing is
+    computed here."""
+    from scripts.betting import priced_rows
+
+    try:
+        return priced_rows.board_card(html=True)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.error("The /props card could not be built: %s", e, exc_info=True)
+        return f"Props non disponibili: {type(e).__name__}"
+
+
 def _handle_league(args: str, conversation: ConversationManager) -> str:
     """Handle /league — show, set, or clear league filter.
 
@@ -3450,6 +3468,8 @@ def run_bot():
                 elif cmd in ("/picks", "/angoli"):
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_picks()
+                elif cmd == "/props":
+                    response_text = _handle_props()
                 elif cmd in ("/record", "/storico"):
                     response_text = _handle_record()
                 elif cmd in ("/formazioni", "/avversario"):
