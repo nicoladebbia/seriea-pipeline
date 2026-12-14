@@ -696,13 +696,14 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
     def fake_predict(*, player_name, is_starter=True, **kw):
         calls.append((player_name, is_starter))
         p = 0.6 if is_starter else 0.2
-        one = {"label": "x", "prob": p, "odds_implied": round(1 / p, 2), "source": "player",
-               "calibrated": False, "expected": 2.0 if is_starter else 0.5,
+        one = {"label": "x", "prob": p, "odds_implied": round(1 / p, 2), "source": "model",
+               "thin": False, "expected": 2.0 if is_starter else 0.5,
                "split": {"1h": p / 2, "2h": p / 2, "both": None, "exp_1h": 1.0, "exp_2h": 1.0, "timing": "measured"}}
         return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
                 "markets": {k: dict(one, split=dict(one["split"])) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
+    # no fit on disk: the men are priced by the stand-in above, and no state is built from the empty table
+    monkeypatch.setattr(pp.player_model, "model_for", lambda as_of=None, model_dir=None: (None, False))
     pms = pd.DataFrame({"player_name": [], "player_id": [], "position": [], "date": []})
     away = [
         {"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
@@ -799,12 +800,13 @@ def test_a_predicted_starter_is_mixed_at_the_predictors_own_start_probability(mo
 
     def fake_predict(*, player_name, is_starter=True, **kw):
         p = 0.6 if is_starter else 0.2
-        one = {"label": "x", "prob": p, "odds_implied": 1.67, "source": "player", "calibrated": False,
+        one = {"label": "x", "prob": p, "odds_implied": 1.67, "source": "model", "thin": False,
                "expected": 2.0 if is_starter else 0.5, "split": None}
         return {"player_name": player_name, "role": pp.STARTER if is_starter else pp.SUB,
                 "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES, "markets": {k: dict(one) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
+    # no fit on disk: the men are priced by the stand-in above, and no state is built from the empty table
+    monkeypatch.setattr(pp.player_model, "model_for", lambda as_of=None, model_dir=None: (None, False))
     away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
              "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
             # the predictor's gate has not passed: the eleven is listed with no probability

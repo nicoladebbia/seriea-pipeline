@@ -2786,6 +2786,24 @@ def check_goal_timing_gate() -> Dict:
     return {"status": "WARNING", "detail": f"{said}; {retake}", "gate_status": state["status"]}
 
 
+def check_player_model() -> Dict:
+    """Is a player model in use, and is the gate on file the gate of that fit?
+
+    Every player prop (shots, fouls, a goal, a card) is priced by the model the
+    weekly job fits on the match record, and carries a tier only from the gate
+    measured with that fit. With no model, one fitted on other inputs, or a gate
+    of another fit, the pages say nothing wrong: a player row is quietly his
+    position's base rate, or a number shown unmeasured. This is where that is said.
+    """
+    try:
+        from scripts.betting import player_predictions as floors
+        state = floors.model_state()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"the player model could not be read: {type(e).__name__}: {e}"}
+    return {"status": "OK" if state["status"] == "ok" else "WARNING", "detail": state["detail"],
+            "model_status": state["status"]}
+
+
 COUNT_TOTALS_GATE_MAX_AGE_DAYS = 14  # the weekly job takes it every Monday; two missed Mondays is a job not running
 
 
@@ -3165,6 +3183,7 @@ def run_health_check() -> Dict:
         "served_follow": check_served_follow(),
         "goal_timing_gate": check_goal_timing_gate(),
         "count_totals_gate": check_count_totals_gate(),
+        "player_model": check_player_model(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -3333,6 +3352,10 @@ def run_health_check() -> Dict:
     counts_gate = result.get("count_totals_gate", {})
     if counts_gate.get("status") == "WARNING":
         issues.append(("WARNING", f"Corners / cards gate: {counts_gate.get('detail')}"))
+
+    props_model = result.get("player_model", {})
+    if props_model.get("status") == "WARNING":
+        issues.append(("WARNING", f"Player model: {props_model.get('detail')}"))
 
     crew = result.get("managers_on_file", {})
     if crew.get("status") == "WARNING":
