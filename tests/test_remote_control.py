@@ -326,7 +326,7 @@ def private_server(tmp_path, monkeypatch):
             Path(where).unlink(missing_ok=True)
         # a server whose last session has ended is gone and answers nothing, and its socket file stays:
         # tmux keeps its sockets in <TMUX_TMPDIR or /tmp>/tmux-<uid>/ (the cleaned environment names no TMUX_TMPDIR)
-        (Path("/tmp") / f"tmux-{os.getuid()}" / socket).unlink(missing_ok=True)
+        (Path("/tmp") / f"tmux-{os.getuid()}" / socket).unlink(missing_ok=True)  # noqa: S108 - tmux's own socket folder
 
 
 def _stand_in(monkeypatch, command: str) -> None:
