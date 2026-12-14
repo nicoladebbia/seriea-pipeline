@@ -106,6 +106,9 @@ class RateModel:
     def __init__(self, trained_through: str = "2000-01-01"):
         self.meta = {"trained_at": f"{trained_through}T00:00:00+00:00", "trained_through": trained_through}
 
+    def dispersion(self, stat: str, role: str) -> float:
+        return 0.0
+
     def expected(self, x: pd.DataFrame, role: str) -> dict[str, np.ndarray]:
         scale = 1.0 if role == STARTER else pp.SUB_MINUTES / 90.0
         source = {"cards": "yellow_cards"}
@@ -209,6 +212,25 @@ class TestCountTail:
         lam = np.array([0.0, 0.3, 1.7, 4.2, float("nan")])
         for k in (1, 2, 3):
             assert pp._count_tails(lam, k) == pytest.approx([_count_tail(float(x), k) for x in lam], abs=1e-12)
+            assert pp._count_tails(lam, k, 0.4) == pytest.approx([_count_tail(float(x), k, 0.4) for x in lam], abs=1e-12)
+
+    @pytest.mark.parametrize("lam,k,alpha", [(0.5, 1, 0.3), (1.2, 2, 0.07), (0.4, 3, 0.4), (3.0, 1, 1.5)])
+    def test_a_wider_tail_is_the_negative_binomials(self, lam, k, alpha):
+        n = 1 / alpha
+        assert _count_tail(lam, k, alpha) == pytest.approx(float(stats.nbinom.sf(k - 1, n, n / (n + lam))), abs=1e-10)
+
+    def test_a_wider_tail_moves_chance_from_the_first_to_the_third(self):
+        """The same expected count: less often at least one, more often three."""
+        assert _count_tail(0.4, 1, 0.4) < _count_tail(0.4, 1) and _count_tail(0.4, 3, 0.4) > _count_tail(0.4, 3)
+
+    def test_the_dispersion_is_found_from_counts_around_their_expected_values(self):
+        rng = np.random.default_rng(4)
+        lam = rng.uniform(0.2, 3.0, 20_000)
+        n = 1 / 0.35
+        wide = rng.negative_binomial(n, n / (n + lam))
+        assert pp.fit_dispersion(wide, lam) == pytest.approx(0.35, abs=0.04)
+        assert pp.fit_dispersion(rng.poisson(lam), lam) == 0.0          # a Poisson's counts: no wider tail
+        assert pp.fit_dispersion(wide[:500], lam[:500]) == 0.0          # too few rows to say
 
 
 # ── a man is priced given his role, by the model ─────────────────────────────
@@ -235,6 +257,25 @@ class TestRoles:
         assert starter["markets"]["shots_o05"]["source"] == "model"
         assert sub["markets"]["shots_o05"]["expected"] == pytest.approx(career * pp.SUB_MINUTES / 90, abs=1e-3)
         assert sub["markets"]["shots_o05"]["prob"] < starter["markets"]["shots_o05"]["prob"]
+
+    def test_the_tail_is_as_wide_as_the_fit_measured_it(self, monkeypatch):
+        """The dispersion the fit carries for a count and role reaches the served
+        number: the same expected count, less often one shot, more often three."""
+        table = self._table()
+        career = (11 * 2.0 + 1.0) / (11 * 85.0 + 25.0) * 90.0
+
+        class Wide(RateModel):
+            def dispersion(self, stat, role):
+                return 0.5 if (stat, role) == ("total_shots", STARTER) else 0.0
+
+        _serve_with(monkeypatch, model=Wide())
+        out = pp.predict_match_players("Inter", "Milan", _sheet((1, "M", True)), [], pms=table, date="2024-06-01")
+        mk = out["home_players"][0]["markets"]
+        assert mk["shots_o05"]["prob"] == pytest.approx(_count_tail(career, 1, 0.5), abs=1e-4)
+        assert mk["shots_o25"]["prob"] == pytest.approx(_count_tail(career, 3, 0.5), abs=1e-4)
+        assert mk["shots_o05"]["prob"] < 1 - np.exp(-career)
+        assert mk["shots_o05"]["expected"] == pytest.approx(career, abs=1e-3)  # the count itself is the model's
+        assert mk["fouls_o05"]["prob"] == pytest.approx(_count_tail(mk["fouls_o05"]["expected"], 1), abs=1e-4)
 
     def test_a_starter_is_projected_at_his_starts_and_a_substitute_at_the_bench_minutes(self, monkeypatch):
         table = self._table()
@@ -402,6 +443,10 @@ def test_the_gate_names_the_fit_and_is_handed_over_only_while_that_fit_is_in_use
     table = _league()
     assert current.meta["trained_through"] == table["date"].max().strftime("%Y-%m-%d")
     assert current.stats(STARTER) == ["total_shots"]  # the one count this league has: nothing is fitted on all zeros
+    # the tail's width is measured with the fit and travels with it
+    assert {"total_shots/starter", "total_shots/sub"} <= set(current.meta["dispersion"])
+    assert json.loads(pp._BACKTEST_PATH.read_text())["dispersion"] == current.meta["dispersion"]
+    assert current.dispersion("total_shots", STARTER) == current.meta["dispersion"]["total_shots/starter"]
     on_disk = json.loads(pp._BACKTEST_PATH.read_text())
     assert on_disk["model"]["trained_at"] == current.trained_at and on_disk["model"]["folder"] == current.meta["folder"]
     gate, halves = pp.floors_gates()

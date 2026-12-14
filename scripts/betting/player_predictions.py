@@ -23,7 +23,9 @@ Method (2026-12-14): the expected count of each stat for the man GIVEN his
 role is a learned model's (``scripts/betting/player_model.py``: one Poisson
 regressor per stat and role on what the record held before the match: his own
 rates, his shot kinds, both clubs' last ten matches, the eleven he is named
-with); P(count >= k) is the Poisson tail of that count. Until then it was his
+with); P(count >= k) is the tail of that count, as wide as the fit measured
+it (``_count_tail``: a negative binomial; a Poisson where the counts are no
+wider). Until then it was his
 own per-90 rate times his projected minutes, through a calibration map: on the
 same walk-forward rows the model is ahead on every market in both roles (the
 gate file holds the numbers). A man with no line on file, or a day with no
@@ -93,7 +95,7 @@ MIN_PRIOR_MATCHES = 10
 
 # ── market definitions ───────────────────────────────────────────────────────
 # col: the per-match count column; line: "Over <line>" means count >= line+1;
-# k = line + 1 is the threshold for the Poisson tail P(count >= k).
+# k = line + 1 is the threshold for the tail P(count >= k) (`_count_tail`).
 # Every col is a column of the match record's player table. A market whose
 # column the record does not hold does not belong here (see the module docstring).
 TARGETS = {
@@ -239,12 +241,33 @@ def load_player_data(league: str = "serie_a") -> pd.DataFrame:
 # THE ENGINE: an expected count -> P(count >= k), given the role
 # =============================================================================
 
-def _count_tail(lam: float, k: int) -> float:
-    """Poisson P(N >= k) for a count with mean lam. k is the threshold (line + 1)."""
+# A count scatters more around its expected value than a Poisson's does (a man
+# plays 60 minutes or 95, the match is open or shut): measured on the model's
+# out-of-fold numbers, the Poisson tail said 1.8% for a substitute's third shot
+# where 2.7% happened, and too much for the first of anything. The tail is a
+# negative binomial of variance lam + alpha * lam^2, alpha fitted per count and
+# role (`fit_dispersion`); alpha = 0 is the Poisson.
+MIN_DISPERSION_ROWS = 2000   # fewer scored rows than this fit no alpha (Poisson)
+MIN_DISPERSION = 0.005       # an alpha under this is a Poisson's
+
+
+def _count_tail(lam: float, k: int, alpha: float = 0.0) -> float:
+    """P(N >= k) for a count with mean ``lam``; k is the threshold (line + 1).
+    Poisson, or with ``alpha`` > 0 a negative binomial of that dispersion."""
     if not lam > 0:        # zero, negative or NaN
         return 0.0
-    # P(N >= k) = 1 - sum_{i=0}^{k-1} e^-lam lam^i / i!  (stable series)
     cdf = 0.0
+    if alpha and alpha > 0:
+        # P(0) = (n / (n + lam))^n,  P(i) = P(i-1) * (i - 1 + n) / i * lam / (n + lam)
+        n = 1.0 / alpha
+        q = lam / (n + lam)
+        term = (1.0 - q) ** n
+        for i in range(k):
+            if i > 0:
+                term *= (i - 1 + n) / i * q
+            cdf += term
+        return max(0.0, min(1.0, 1.0 - cdf))
+    # P(N >= k) = 1 - sum_{i=0}^{k-1} e^-lam lam^i / i!  (stable series)
     term = math.exp(-lam)
     for i in range(k):
         if i > 0:
@@ -253,12 +276,53 @@ def _count_tail(lam: float, k: int) -> float:
     return max(0.0, min(1.0, 1.0 - cdf))
 
 
-def _count_tails(lam: np.ndarray, k: int) -> np.ndarray:
+def _count_tails(lam: np.ndarray, k: int, alpha: float = 0.0) -> np.ndarray:
     """``_count_tail`` over an array (the scorer's rows)."""
-    from scipy.stats import poisson
+    from scipy.stats import nbinom, poisson
 
     lam = np.asarray(lam, dtype=float)
-    return np.where(lam > 0, poisson.sf(k - 1, np.clip(lam, 1e-12, None)), 0.0)
+    safe = np.clip(lam, 1e-12, None)
+    if alpha and alpha > 0:
+        n = 1.0 / alpha
+        return np.where(lam > 0, nbinom.sf(k - 1, n, n / (n + safe)), 0.0)
+    return np.where(lam > 0, poisson.sf(k - 1, safe), 0.0)
+
+
+def fit_dispersion(counts: np.ndarray, lam: np.ndarray) -> float:
+    """The alpha that makes counts scattered around their expected values most
+    likely (negative binomial, variance lam + alpha * lam^2). 0.0 (a Poisson)
+    with fewer than ``MIN_DISPERSION_ROWS`` rows or when the fit says so."""
+    from scipy.optimize import minimize_scalar
+    from scipy.stats import nbinom
+
+    y, lam = np.asarray(counts, dtype=float), np.asarray(lam, dtype=float)
+    ok = np.isfinite(y) & np.isfinite(lam) & (lam > 0)
+    y, lam = y[ok], lam[ok]
+    if len(y) < MIN_DISPERSION_ROWS:
+        return 0.0
+
+    def nll(alpha: float) -> float:
+        n = 1.0 / alpha
+        return float(-nbinom.logpmf(y, n, n / (n + lam)).sum())
+
+    alpha = float(minimize_scalar(nll, bounds=(1e-4, 5.0), method="bounded").x)
+    return round(alpha, 4) if alpha >= MIN_DISPERSION else 0.0
+
+
+def dispersions(frame: pd.DataFrame, oof: pd.DataFrame, rows: pd.Series | None = None) -> dict[str, float]:
+    """{"<count>/<role>": alpha} from out-of-fold expected counts: the scored
+    rows of ``frame`` (all of them, or those ``rows`` marks)."""
+    scored = oof["fold"].notna() if rows is None else (oof["fold"].notna() & rows)
+    out: dict[str, float] = {}
+    for role in (STARTER, SUB):
+        in_role = player_model.role_rows(frame, role) & scored
+        for col in _RATE_COLS:
+            if f"lam_{col}" not in oof.columns:
+                continue
+            mask = (in_role & frame[col].notna() & oof[f"lam_{col}"].notna()).to_numpy()
+            out[f"{col}/{role}"] = fit_dispersion(frame.loc[mask, col].to_numpy(dtype=float),
+                                                  oof.loc[mask, f"lam_{col}"].to_numpy(dtype=float))
+    return out
 
 
 def _role_rows(feat: pd.DataFrame, role: str) -> pd.DataFrame:
@@ -361,11 +425,14 @@ def _player_market_probs(
     role: str = STARTER,
     source: str = SOURCE_MODEL,
     thin: bool = False,
+    alpha_by_col: dict[str, float] | None = None,
 ) -> dict[str, dict]:
     """Every market's probability for one man in one role.
 
     ``lam_by_col``: the model's expected count of each column for him in this
-    role; the probability is its Poisson tail. A column the model gave nothing
+    role; the probability is its tail (``_count_tail``) at the dispersion the
+    fit measured for that count and role (``alpha_by_col``; none = Poisson).
+    A column the model gave nothing
     for (he has no line on file, no model is on disk, or the role has no fit
     for the stat) is the base rate of his position in that role (of everybody
     in that role when the position is unknown), and says so.
@@ -380,7 +447,7 @@ def _player_market_probs(
         split = None
         if lam is not None and lam == lam:
             lam = float(lam)
-            prob = _count_tail(lam, k)
+            prob = _count_tail(lam, k, float((alpha_by_col or {}).get(col) or 0.0))
             src = source
             split = _interval_split(lam, k, proj_minutes, role == STARTER, _get_half_shares().get(col, 0.5))
         else:
@@ -432,6 +499,7 @@ def predict_player_markets(
     prior_n = int(priced.get("prior_n") or 0)
     proj_minutes = _projected_minutes(role, priced.get("start_minutes"))
     markets = _player_market_probs(priced.get("lam"), proj_minutes, position, base_rates or {}, role=role,
+                                   alpha_by_col=priced.get("alpha"),
                                    source=priced.get("source") or SOURCE_MODEL,
                                    thin=prior_n < MIN_PRIOR_MATCHES)
     return {
@@ -458,6 +526,7 @@ def _model_prices(pms: pd.DataFrame, model, source: str, home_team: str, away_te
     if not len(x):
         return []
     lam = {role: model.expected(x, role) for role in (STARTER, SUB)}
+    alpha = {role: {col: model.dispersion(col, role) for col in lam[role]} for role in (STARTER, SUB)}
     is_priced = x["_priced"].to_numpy(dtype=bool)
     prior_n = x["prior_n"].to_numpy(dtype=float)
     start_min = x["start_min_prior"].fillna(x["min_prior"]).to_numpy(dtype=float)
@@ -467,7 +536,7 @@ def _model_prices(pms: pd.DataFrame, model, source: str, home_team: str, away_te
             out.append({})
             continue
         minutes = None if start_min[i] != start_min[i] else float(start_min[i])
-        out.append({role: {"lam": {col: float(v[i]) for col, v in lam[role].items()},
+        out.append({role: {"lam": {col: float(v[i]) for col, v in lam[role].items()}, "alpha": alpha[role],
                            "prior_n": int(prior_n[i]), "start_minutes": minutes, "source": source}
                     for role in (STARTER, SUB)})
     return out
@@ -748,7 +817,8 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
     by models fitted on the seasons before it).
 
     The rows are that season's appearances in the role, each at the probability
-    the page would have served: the Poisson tail of the model's expected count.
+    the page would have served: the tail of the model's expected count, at the
+    dispersion measured on the test seasons BEFORE it (``dispersions``).
     Starters and substitutes are scored apart, because they are priced apart,
     and so are men with a THIN history (fewer than ``MIN_PRIOR_MATCHES`` matches
     of 60 minutes on file before the row): a debutant's number is the model's
@@ -769,12 +839,16 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
                 for role in (STARTER, SUB)}
         for which in ("full", "thin")}
     used: list[str] = []
+    used_alpha: dict[str, dict[str, float]] = {}
     for ts in test_seasons:
         train = frame[season < ts]
         test = frame[season == ts]
         if not len(train) or not len(test):
             continue
         rates = compute_position_base_rates(train)
+        # how wide the tail is, from the test seasons already scored (none before the first: a Poisson)
+        alphas = dispersions(frame, oof, season < ts)
+        used_alpha[ts] = alphas
         season_used = False
         for role in (STARTER, SUB):
             in_role = player_model.role_rows(test, role)
@@ -790,7 +864,8 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
                 role_rates = rates[role][key]
                 overall = role_rates["_overall"]
                 y = (rows[col] >= k).astype(float).to_numpy()
-                prob = np.clip(_count_tails(lam.loc[rows.index].to_numpy(dtype=float), k), 0.0, 0.99)
+                prob = np.clip(_count_tails(lam.loc[rows.index].to_numpy(dtype=float), k,
+                                            alphas.get(f"{col}/{role}", 0.0)), 0.0, 0.99)
                 pos = np.array([float(role_rates.get(str(pos), overall)) for pos in rows["position"]])
                 thin = (rows["prior_n"] < MIN_PRIOR_MATCHES).to_numpy()
                 match = rows["match_id"].to_numpy()
@@ -816,8 +891,10 @@ def score_markets(frame: pd.DataFrame, oof: pd.DataFrame, test_seasons: tuple[st
     markets, thin_markets = scored("full"), scored("thin")
     return {
         "generated_at": datetime.now(UTC).isoformat(), "test_seasons": used,
-        "rows": ("appearances in the role, at the Poisson tail of the model's out-of-fold expected count; "
+        "rows": ("appearances in the role, at the tail of the model's out-of-fold expected count (a negative "
+                 "binomial at the dispersion of the test seasons before the row's, a Poisson in the first); "
                  f"'thin' = fewer than {MIN_PRIOR_MATCHES} matches of 60 minutes on file before the row"),
+        "dispersion_by_season": {ts: used_alpha[ts] for ts in used},
         "gate_rule": {"skill_vs_position": _FLOOR_SKILL_GATE, "min_z": _FLOOR_Z_GATE,
                       "min_of_both_outcomes": _FLOOR_N_GATE},
         "markets": markets, "thin_markets": thin_markets,
@@ -945,8 +1022,13 @@ def train(league: str = "serie_a", pms: pd.DataFrame | None = None, test_seasons
         raise PlayerModelUnfit("no stat had enough rows in any role to fit a model")
     _check_fit(models, frame, features)
     trained_at = datetime.now(UTC).isoformat()
+    # the served tail: the dispersion of every scored row (the walk-forward used, for each
+    # season, the same measure on the seasons before it)
+    dispersion = dispersions(frame, oof)
+    backtest["dispersion"] = dispersion
     meta = {
         "trained_at": trained_at,
+        "dispersion": dispersion,
         "trained_through": pd.Timestamp(frame["date"].max()).strftime("%Y-%m-%d"),
         "feature_version": player_model.FEATURE_VERSION,
         "features": features,

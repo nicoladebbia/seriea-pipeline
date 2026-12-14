@@ -127,8 +127,8 @@ FEATURES: tuple[str, ...] = (
     *_XI_INPUTS,
 )
 
-# One fit. Poisson deviance on the count; the page's P(count >= k) is the
-# Poisson tail of what comes out.
+# One fit. Poisson deviance on the count; the page's P(count >= k) is the tail
+# of what comes out (`player_predictions._count_tail`, at the fit's dispersion).
 PARAMS: dict = {
     "objective": "poisson",
     "learning_rate": 0.03,
@@ -594,6 +594,11 @@ class PlayerModel:
 
     def stats(self, role: str) -> list[str]:
         return sorted(s for s, r in self.boosters if r == role)
+
+    def dispersion(self, stat: str, role: str) -> float:
+        """How much wider than a Poisson's the count's tail is (0.0 = a Poisson),
+        as measured with this fit on its out-of-fold numbers."""
+        return float((self.meta.get("dispersion") or {}).get(f"{stat}/{role}") or 0.0)
 
     def expected(self, x: pd.DataFrame, role: str) -> dict[str, np.ndarray]:
         """{stat: expected count of every row of ``x``, played in ``role``}."""
